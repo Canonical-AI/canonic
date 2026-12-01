@@ -29,6 +29,12 @@
                         <MoreHorizontal :size="15" />
                     </button>
                     <div v-if="showActionMenu" class="action-popover">
+                        <button class="popover-item" role="switch" :aria-checked="store.showAiEdits" @click="store.showAiEdits = !store.showAiEdits">
+                            <PenLine :size="12" />
+                            <span>Show AI edits</span>
+                            <Check v-if="store.showAiEdits" :size="12" class="popover-check" />
+                        </button>
+                        <div class="popover-divider" />
                         <button class="popover-item" @click="copyFullPath">
                             <Copy :size="12" />
                             <span>Copy full path</span>
@@ -259,12 +265,12 @@
 </template>
 
 <script setup>
-import { ref, computed, watch, onMounted, nextTick, provide } from "vue";
+import { ref, computed, watch, onMounted, onBeforeUnmount, nextTick, provide } from "vue";
 import { MilkdownProvider } from "@milkdown/vue";
 import { ProsemirrorAdapterProvider } from "@prosemirror-adapter/vue";
 import { useAppStore } from "../../store";
 import { v4 as uuidv4 } from "uuid";
-import { Tag, GitFork, GitBranch, ArrowLeft, Columns2, MoreHorizontal, Copy, Trash2, FolderInput } from "lucide-vue-next";
+import { Tag, GitFork, GitBranch, ArrowLeft, Columns2, MoreHorizontal, Copy, Trash2, FolderInput, Check, PenLine } from "lucide-vue-next";
 import MilkdownEditor from "./MilkdownEditor.vue";
 import InDocFindBar from "./InDocFindBar.vue";
 import { matchesHotkey } from "../../utils/hotkey.js";
@@ -277,8 +283,6 @@ const editorContentEl = ref(null);
 const editorScrollEl = ref(null);
 const commentTextareaEl = ref(null);
 const titleInput = ref(null);
-const localContent = ref("");
-const editorInitialized = ref(false);
 
 const selectionPopover = ref({ visible: false, x: 0, y: 0, text: "" });
 const commentInput = ref({ visible: false, text: "" });
@@ -471,22 +475,11 @@ async function confirmTitleRename() {
     await store.renameFile(store.currentFile, newName);
 }
 
-// Keep localContent in sync when store changes (file switch)
-watch(
-    () => store.currentContent,
-    (val) => {
-        localContent.value = val || "";
-    },
-    { immediate: true },
-);
-
 // Clear active comment when switching files so stale IDs don't linger.
-// Also reset the init-update guard so the new editor's first serialization doesn't mark dirty.
 watch(
     () => store.currentFile,
     () => {
         store.setActiveComment(null);
-        editorInitialized.value = false;
     },
 );
 
@@ -517,35 +510,24 @@ watch(
 );
 
 function onContentUpdate(markdown) {
-    localContent.value = markdown;
-    if (!editorInitialized.value) {
-        // First emission is the editor's init serialization (remark may normalize whitespace,
-        // escape sequences, etc.) — accept it as the new baseline without marking dirty.
-        editorInitialized.value = true;
-        store.currentContent = markdown;
-        return;
-    }
-
     if (markdown !== store.currentContent) {
-        // Only mark dirty if the editor has focus (user typing) or if the change
-        // is significant (more than just whitespace/normalization).
-        if (store.isDirty) {
-            store.currentContent = markdown;
-        } else if (
-            editorHasFocus() ||
-            markdown.trim() !== store.currentContent.trim()
-        ) {
-            store.currentContent = markdown;
-            store.isDirty = true;
-        } else {
-            // Silently sync background normalization (whitespace, etc) without marking dirty
-            store.currentContent = markdown;
-        }
+        store.currentContent = markdown;
+        store.isDirty = true;
     }
 }
 
+function flushActiveEditor() {
+    milkdownEditor.value?.flushContent();
+}
+onMounted(() => store.setEditorFlush(flushActiveEditor));
+onBeforeUnmount(() => {
+    store.setEditorFlush(null);
+    clearTimeout(autoSaveTimer);
+});
+
 async function save() {
-    await store.saveFile(localContent.value);
+    flushActiveEditor();
+    if (store.isDirty) await store.saveFile(store.currentContent);
 }
 
 // Auto-save every 30s when dirty
@@ -862,6 +844,8 @@ onMounted(() => {
 .popover-item--danger {
     color: var(--danger, #e5534b);
 }
+.popover-check { margin-left: auto; }
+
 .popover-item--danger:hover {
     background: rgba(229, 83, 75, 0.1);
 }

@@ -31,6 +31,7 @@
                 <ProsemirrorAdapterProvider>
                     <MilkdownProvider :key="`${filePath}:${reloadKey}`">
                         <MilkdownEditor
+                            ref="milkdownEditor"
                             :content="content"
                             :comments="[]"
                             :readonly="false"
@@ -59,6 +60,7 @@ const props = defineProps({
 
 const store = useAppStore();
 const rootRef = ref(null);
+const milkdownEditor = ref(null);
 const content = ref("");
 // editBaseline: last serialized markdown we accepted — used to detect real edits.
 // diskBaseline: what we believe is on disk — used to detect *external* changes so a
@@ -126,21 +128,15 @@ watch(
     },
 );
 
-// Milkdown emits serialized markdown on every doc change. We only treat it as a
-// real edit when it diverges from the last loaded/saved text AND the editor has
-// focus — that filters out background normalization passes (which would otherwise
-// rewrite a doc the user merely opened beside their work).
+// Milkdown emits only changed documents, including metadata-only replacements.
 function onUpdate(markdown) {
     content.value = markdown;
     if (markdown === editBaseline.value) {
         dirty.value = false;
         return;
     }
-    const focused = rootRef.value?.contains(document.activeElement);
-    if (focused) {
-        dirty.value = true;
-        scheduleSave();
-    }
+    dirty.value = true;
+    scheduleSave();
 }
 
 function scheduleSave() {
@@ -149,6 +145,7 @@ function scheduleSave() {
 }
 
 async function flush() {
+    milkdownEditor.value?.flushContent();
     clearTimeout(saveTimer);
     if (!dirty.value || saving.value) return;
     const snapshot = content.value;

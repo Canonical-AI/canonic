@@ -2,6 +2,7 @@ import { defineStore } from "pinia";
 import { ref, reactive, computed, watch } from "vue";
 import demoConfig from "../demo/config.json";
 import { storage } from "../utils/storage.js";
+import { normalizeAiMarkdown, readAiMarkdown, replaceAiMarkdown } from "../utils/ai-markdown.js";
 
 export const useAppStore = defineStore("app", () => {
   // ==========================================
@@ -306,6 +307,11 @@ export const useAppStore = defineStore("app", () => {
   const commitLog = ref([]);
   const fileIsUncommitted = ref(false);
   const isDirty = ref(false);
+  const showAiEdits = ref(false);
+  let flushEditor;
+  function setEditorFlush(flush) {
+    flushEditor = flush;
+  }
   const unsavedBuffer = reactive({});
   const isLoading = ref(false);
 
@@ -1589,7 +1595,7 @@ export const useAppStore = defineStore("app", () => {
     const normalized = normalizeMarkdown(content);
     await api.files.write(workspacePath.value, filePath, normalized);
     clearUnsaved(filePath);
-    api.search.index(workspacePath.value, filePath, normalized);
+    api.search.index(workspacePath.value, filePath, readAiMarkdown(normalized).body);
     return normalized;
   }
 
@@ -1605,6 +1611,7 @@ export const useAppStore = defineStore("app", () => {
   // ── ACTIVE FILE LOAD & SAVE ──
   // ==========================================
   async function openFile(filePath) {
+    flushEditor?.();
     // Close search view if open — user navigated to a doc
     if (searchViewOpen.value) searchViewOpen.value = false;
 
@@ -1655,34 +1662,32 @@ export const useAppStore = defineStore("app", () => {
       await loadCommitLog();
       await loadDocVersions();
       if (diskContent) {
-        api.search.index(workspacePath.value, filePath, diskContent);
+        api.search.index(workspacePath.value, filePath, readAiMarkdown(diskContent).body);
       }
     }
     await logEvent("file:open");
   }
 
-  function normalizeMarkdown(md) {
-    return (
-      md
-        .replace(/\r\n/g, "\n") // consistent line endings
-        .replace(/[ \t]+$/gm, "") // strip trailing whitespace per line
-        .trimEnd() + "\n"
-    ); // single trailing newline
-    // NOTE: blank lines between blocks are intentionally preserved (no collapse)
-    // so user-authored spacing round-trips. Empty paragraphs map to blank lines
-    // via preserveEmptyLinesRemark / stripEmptyLineBr in MilkdownEditor.vue.
-  }
+  const normalizeMarkdown = normalizeAiMarkdown;
 
   async function saveFile(content) {
-    if (!currentFile.value) return;
+    const workspace = workspacePath.value;
+    const file = currentFile.value;
+    if (!file) return;
+    const editorAtStart = currentContent.value;
     const normalized = normalizeMarkdown(content);
-    await api.files.write(workspacePath.value, currentFile.value, normalized);
-    currentContent.value = normalized;
-    isDirty.value = false;
-    clearUnsaved(currentFile.value);
-    if (workspacePath.value) {
-      api.search.index(workspacePath.value, currentFile.value, content);
-      await checkFileStatus();
+    await api.files.write(workspace, file, normalized);
+    if (workspacePath.value !== workspace) return;
+    if (currentFile.value === file && currentContent.value === editorAtStart) {
+      currentContent.value = normalized;
+      isDirty.value = false;
+      clearUnsaved(file);
+    } else if (currentFile.value !== file && unsavedBuffer[file] === content) {
+      clearUnsaved(file);
+    }
+    if (workspace) {
+      api.search.index(workspace, file, readAiMarkdown(normalized).body);
+      if (currentFile.value === file) await checkFileStatus();
     }
   }
 
@@ -1738,12 +1743,20 @@ export const useAppStore = defineStore("app", () => {
   }
 
   async function commitFile(message) {
-    if (!workspacePath.value || !currentFile.value) return;
-    const result = await api.git.commit(
-      workspacePath.value,
-      currentFile.value,
-      message,
-    );
+    const workspace = workspacePath.value;
+    const file = currentFile.value;
+    if (!workspace || !file) return;
+    flushEditor?.();
+    const snapshot = currentContent.value;
+    try {
+      if (isDirty.value) await saveFile(snapshot);
+    } catch (error) {
+      return { success: false, error: error.message };
+    }
+    if (workspacePath.value !== workspace || currentFile.value !== file || isDirty.value) {
+      return { success: false, error: "The document changed. Save a checkpoint again." };
+    }
+    const result = await api.git.commit(workspace, file, message);
     if (result.success) {
       fileIsUncommitted.value = false;
       await loadCommitLog().catch((e) =>
@@ -2300,7 +2313,7 @@ export const useAppStore = defineStore("app", () => {
   function _applyReplacementToText(content, query, replacement, opts) {
     const re = _buildSearchRegex(query, opts);
     if (!re) return content;
-    return content.replace(re, replacement);
+    return replaceAiMarkdown(content, re, replacement);
   }
 
   async function replaceAllInWorkspace() {
@@ -2312,6 +2325,7 @@ export const useAppStore = defineStore("app", () => {
     const targets = wsSearch.results.branch || [];
     const skipped = (wsSearch.results.other || []).length;
     let replacedFiles = 0;
+    flushEditor?.();
     for (const fileResult of targets) {
       const filePath = fileResult.filePath;
       let original;
@@ -2336,6 +2350,7 @@ export const useAppStore = defineStore("app", () => {
       if (currentFile.value === filePath) {
         currentContent.value = next;
         isDirty.value = true;
+        editorRevision.value += 1;
       } else {
         unsavedBuffer[filePath] = next;
       }
@@ -2352,6 +2367,7 @@ export const useAppStore = defineStore("app", () => {
     }
     const targets = wsSearch.results.branch || [];
     if (!targets.length || !wsSearch.query) return { replaced: 0, skipped: 0 };
+    flushEditor?.();
     const first = targets[0];
     const filePath = first.filePath;
     let original;
@@ -2364,18 +2380,14 @@ export const useAppStore = defineStore("app", () => {
     }
     const re = _buildSearchRegex(wsSearch.query, wsSearch.opts);
     if (!re) return { replaced: 0, skipped: 0 };
-    const next = (original || "").replace(re, (match, ...rest) => {
-      re.lastIndex = 0;
-      return wsSearch.replace;
-    });
-    // Above replaces all on the line — for true "next only" semantics use a one-shot regex.
     const oneShot = new RegExp(re.source, re.flags.replace("g", ""));
-    const single = (original || "").replace(oneShot, wsSearch.replace);
+    const single = replaceAiMarkdown(original || "", oneShot, wsSearch.replace);
     if (single === original)
       return { replaced: 0, skipped: (wsSearch.results.other || []).length };
     if (currentFile.value === filePath) {
       currentContent.value = single;
       isDirty.value = true;
+      editorRevision.value += 1;
     } else {
       unsavedBuffer[filePath] = single;
     }
@@ -3609,6 +3621,8 @@ export const useAppStore = defineStore("app", () => {
     staleCommentIds,
     setStaleCommentIds,
     isDirty,
+    showAiEdits,
+    setEditorFlush,
     unsavedBuffer,
     fileIsUncommitted,
     isLoading,

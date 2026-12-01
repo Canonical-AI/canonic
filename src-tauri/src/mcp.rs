@@ -176,7 +176,9 @@ fn tool_read_doc(args: &Value) -> Value {
                 return json!({ "error": format!("Doc not found: {}", path) });
             }
             match std::fs::read_to_string(&fp) {
-                Ok(content) => json!({ "content": content }),
+                // Strip our provenance footer: agents see the clean Markdown
+                // body, never metadata echoed back as if it were content.
+                Ok(content) => json!({ "content": crate::ai_provenance::strip_footer(&content) }),
                 Err(e) => json!({ "error": e.to_string() }),
             }
         }
@@ -195,11 +197,16 @@ fn tool_write_doc(args: &Value) -> Value {
                 }
             }
 
+            // Authoritative pre-write content: what the user actually sees.
+            // The unsaved buffer wins when present; otherwise the file on disk.
+            let mut pre_content = std::fs::read_to_string(&fp).unwrap_or_default();
+
             // If the user has unsaved changes, persist AND snapshot them into git
             // history before the agent overwrites the file — otherwise their work is
             // only recoverable if the watcher's debounced auto-commit happens to win
             // the race against the agent write below (it usually doesn't).
             if let Some(unsaved) = get_unsaved_content(path) {
+                pre_content = unsaved.clone();
                 if let Err(e) = std::fs::write(&fp, &unsaved) {
                     log::error!("Failed to write unsaved changes for {:?}: {}", fp, e);
                 } else if let Ok(rel) = rel_doc_path(path) {
@@ -219,11 +226,16 @@ fn tool_write_doc(args: &Value) -> Value {
                 }
             }
 
-            match std::fs::write(&fp, content) {
-                // Push to any live share viewers, same as files_write.
+            // Mark only the raw Markdown characters the agent inserted/replaced,
+            // keep surviving prior marks, and ignore any footer the agent echoed.
+            let persisted = crate::ai_provenance::apply_agent_write(&pre_content, content);
+
+            match std::fs::write(&fp, &persisted) {
+                // Push the persisted annotated content to live share viewers,
+                // same as files_write.
                 Ok(_) => {
                     if let Ok(rel) = rel_doc_path(path) {
-                        crate::server::push_update(&rel, content);
+                        crate::server::push_update(&rel, &persisted);
                     }
                     json!({ "ok": true })
                 }
@@ -247,7 +259,11 @@ fn tool_create_doc(args: &Value) -> Value {
                     return json!({ "error": e.to_string() });
                 }
             }
-            match std::fs::write(&fp, content) {
+            // A newly created doc is wholly agent-authored: mark the whole body
+            // (and ignore a footer if the agent supplied one).
+            let body = crate::ai_provenance::strip_footer(content);
+            let persisted = crate::ai_provenance::annotate_created(body);
+            match std::fs::write(&fp, &persisted) {
                 Ok(_) => json!({ "ok": true }),
                 Err(e) => json!({ "error": e.to_string() }),
             }
@@ -869,5 +885,25 @@ mod tests {
     fn resolve_path_requires_open_workspace() {
         // No workspace is set under cargo test, so containment can't be checked → Err.
         assert!(resolve_path("foo.md").is_err());
+    }
+
+    #[test]
+    fn agent_write_persists_provenance_and_read_strips_it() {
+        let persisted = crate::ai_provenance::apply_agent_write("old text", "old text plus new");
+        assert!(persisted.starts_with("old text plus new\n\n"));
+        assert!(persisted.contains("<!-- canonic-ai:v1 "));
+        assert_eq!(
+            crate::ai_provenance::strip_footer(&persisted),
+            "old text plus new"
+        );
+    }
+
+    #[test]
+    fn created_doc_marks_whole_body_and_read_strips_it() {
+        let body = "fresh body 🚀";
+        let persisted = crate::ai_provenance::annotate_created(body);
+        let parsed = crate::ai_provenance::parse(&persisted);
+        assert_eq!(parsed.body, body);
+        assert_eq!(parsed.ranges, vec![(0, body.encode_utf16().count())]);
     }
 }

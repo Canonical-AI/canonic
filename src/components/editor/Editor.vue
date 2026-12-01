@@ -34,6 +34,11 @@
                             <span>Show AI edits</span>
                             <Check v-if="store.showAiEdits" :size="12" class="popover-check" />
                         </button>
+                        <button class="popover-item" role="switch" :aria-checked="store.showWritingReview" @click="store.showWritingReview = !store.showWritingReview">
+                            <ListChecks :size="12" />
+                            <span>Writing review</span>
+                            <Check v-if="store.showWritingReview" :size="12" class="popover-check" />
+                        </button>
                         <div class="popover-divider" />
                         <button class="popover-item" @click="copyFullPath">
                             <Copy :size="12" />
@@ -270,7 +275,7 @@ import { MilkdownProvider } from "@milkdown/vue";
 import { ProsemirrorAdapterProvider } from "@prosemirror-adapter/vue";
 import { useAppStore } from "../../store";
 import { v4 as uuidv4 } from "uuid";
-import { Tag, GitFork, GitBranch, ArrowLeft, Columns2, MoreHorizontal, Copy, Trash2, FolderInput, Check, PenLine } from "lucide-vue-next";
+import { Tag, GitFork, GitBranch, ArrowLeft, Columns2, MoreHorizontal, Copy, Trash2, FolderInput, Check, PenLine, ListChecks } from "lucide-vue-next";
 import MilkdownEditor from "./MilkdownEditor.vue";
 import InDocFindBar from "./InDocFindBar.vue";
 import { matchesHotkey } from "../../utils/hotkey.js";

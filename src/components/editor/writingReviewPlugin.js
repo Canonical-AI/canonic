@@ -91,8 +91,8 @@ function collectTextPieces(block, blockPos) {
   const pieces = []
 
   block.descendants((node, relPos) => {
-    if (!node.isText) return true
-    if (node.marks.some(isInlineCodeMark)) {
+    if (!node.isText && !node.isLeaf) return true
+    if (!node.isText || node.marks.some(isInlineCodeMark)) {
       text += ' '
       pieces.push({ text: ' ', from: null })
       return false
@@ -113,7 +113,7 @@ function resolveRange(pieces, start, end) {
   for (const piece of pieces) {
     const pieceStart = offset
     const pieceEnd = offset + piece.text.length
-
+    if (piece.from === null && start < pieceEnd && end > pieceStart) return null
     if (from === null && start < pieceEnd && start >= pieceStart && piece.from != null) {
       from = piece.from + (start - pieceStart)
     }
@@ -180,13 +180,18 @@ function wordCount(text) {
   return text.split(/\s+/).filter(Boolean).length
 }
 
+// Start conservatively: two pronoun-led clauses with an obvious finite verb
+// separated only by a comma. Leave broader grammar judgments out of v1.
+const SIMPLE_COMMA_SPLICE = /^(?:i|you|he|she|it|we|they)\s+(?:am|is|are|was|were|have|has|had|do|does|did|can|could|will|would|should|must)\b[^,;]+,\s+(?:i|you|he|she|it|we|they)\s+(?:am|is|are|was|were|have|has|had|do|does|did|can|could|will|would|should|must)\b/i
+
 function collectSentenceIssues(text, pieces, limit) {
   const issues = []
   if (limit <= 0) return issues
 
   for (const sentence of splitSentences(text)) {
     const words = wordCount(sentence.text)
-    if (words < LONG_SENTENCE_WORDS && sentence.text.length < LONG_SENTENCE_CHARS) {
+    const commaSplice = SIMPLE_COMMA_SPLICE.test(sentence.text)
+    if (!commaSplice && words < LONG_SENTENCE_WORDS && sentence.text.length < LONG_SENTENCE_CHARS) {
       continue
     }
     const range = resolveRange(pieces, sentence.start, sentence.end)
@@ -195,7 +200,9 @@ function collectSentenceIssues(text, pieces, limit) {
     issues.push({
       kind: 'sentence',
       className: REVIEW_SENTENCE_CLASS,
-      message: sentenceMessage(words),
+      message: commaSplice
+        ? 'Possible comma splice. Consider using a period, semicolon, or conjunction between the clauses.'
+        : sentenceMessage(words),
       text: sentence.text,
       ...range,
     })

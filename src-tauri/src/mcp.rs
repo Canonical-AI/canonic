@@ -205,23 +205,21 @@ fn tool_write_doc(args: &Value) -> Value {
             // history before the agent overwrites the file — otherwise their work is
             // only recoverable if the watcher's debounced auto-commit happens to win
             // the race against the agent write below (it usually doesn't).
+            let mut saved_snapshot = None;
             if let Some(unsaved) = get_unsaved_content(path) {
                 pre_content = unsaved.clone();
                 if let Err(e) = std::fs::write(&fp, &unsaved) {
                     log::error!("Failed to write unsaved changes for {:?}: {}", fp, e);
                 } else if let Ok(rel) = rel_doc_path(path) {
                     if let Ok(ws) = workspace_path() {
-                        if let Err(e) = crate::commands::git_commit(
+                        match crate::commands::git_commit(
                             ws,
                             rel.clone(),
                             "Auto-save before agent edit".to_string(),
                         ) {
-                            log::warn!("Auto-save commit before agent edit failed for {rel}: {e}");
+                            Ok(_) => saved_snapshot = Some(unsaved),
+                            Err(e) => log::warn!("Auto-save commit before agent edit failed for {rel}: {e}"),
                         }
-                    }
-                    if let Some(app) = crate::commands::app_handle() {
-                        use tauri::Emitter;
-                        let _ = app.emit("agent:file-saved", json!({ "path": rel }));
                     }
                 }
             }
@@ -236,6 +234,11 @@ fn tool_write_doc(args: &Value) -> Value {
                 Ok(_) => {
                     if let Ok(rel) = rel_doc_path(path) {
                         crate::server::push_update(&rel, &persisted);
+                        if let (Some(app), Ok(workspace)) = (crate::commands::app_handle(), workspace_path()) {
+                            let _ = app.emit("agent:file-saved", json!({
+                                "path": rel, "workspacePath": workspace, "snapshot": saved_snapshot, "content": persisted,
+                            }));
+                        }
                     }
                     json!({ "ok": true })
                 }

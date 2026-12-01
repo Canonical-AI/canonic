@@ -13,7 +13,7 @@ import git from 'isomorphic-git'
 import MilkdownEditor from '../../src/components/editor/MilkdownEditor.vue'
 import { encodeAiMarkdown, readAiMarkdown } from '../../src/utils/ai-markdown.js'
 
-const store = reactive({ showAiEdits: false, fileIndex: {}, setStaleCommentIds() {} })
+const store = reactive({ showAiEdits: false, showWritingReview: false, fileIndex: {}, setStaleCommentIds() {} })
 vi.mock('../../src/store', () => ({ useAppStore: () => store }))
 
 async function open(source) {
@@ -41,6 +41,24 @@ async function open(source) {
     throw error
   }
 }
+
+it('shows Writing Review on an open document without changing its content', async () => {
+  store.showWritingReview = true // keep the mode enabled across document switches
+  const editor = await open('It was very useful, we were all surprised.')
+  try {
+    await vi.waitFor(() => expect(editor.wrapper.find('.canonic-review-filler').exists()).toBe(true))
+    expect(editor.wrapper.get('.canonic-review-filler').text()).toBe('very')
+    expect(editor.wrapper.get('.canonic-review-sentence').attributes('title')).toMatch(/comma splice/i)
+    expect(editor.flush()).toBeUndefined()
+    store.showWritingReview = false
+    await nextTick()
+    expect(editor.wrapper.find('.canonic-review-filler').exists()).toBe(false)
+    expect(editor.flush()).toBeUndefined()
+  } finally {
+    store.showWritingReview = false
+    editor.wrapper.unmount()
+  }
+})
 
 it('accepts actual autocomplete, toggles its display without an edit, and loads attribution from a Git checkpoint', async () => {
   store.showAiEdits = false

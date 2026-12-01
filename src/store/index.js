@@ -308,6 +308,7 @@ export const useAppStore = defineStore("app", () => {
   const fileIsUncommitted = ref(false);
   const isDirty = ref(false);
   const showAiEdits = ref(false);
+  const showWritingReview = ref(false);
   let flushEditor;
   function setEditorFlush(flush) {
     flushEditor = flush;
@@ -970,12 +971,25 @@ export const useAppStore = defineStore("app", () => {
       agentActivity.value = null;
       actionPickerOpen.value = false;
     });
-    api.agentSession.onFileSaved?.((data) => {
-      const filePath = data.path;
-      if (currentFile.value === filePath) {
+    api.agentSession.onFileSaved?.(({ path, workspacePath: workspace, snapshot, content }) => {
+      if (!path || workspace !== workspacePath.value || typeof content !== "string") return;
+      if (currentFile.value === path) {
+        flushEditor?.();
+        if (isDirty.value && currentContent.value !== snapshot) {
+          externalChangeNotice.value = { file: path, at: Date.now() };
+          return;
+        }
+        if (currentContent.value !== content) {
+          currentContent.value = content;
+          editorRevision.value += 1;
+        }
+        clearUnsaved(path);
+        externalChangeNotice.value = null;
         isDirty.value = false;
+      } else if (typeof snapshot === "string" && unsavedBuffer[path] === snapshot) {
+        clearUnsaved(path);
       }
-      clearUnsaved(filePath);
+      externalReloadAt.value = Date.now();
     });
   }
 
@@ -1058,14 +1072,19 @@ export const useAppStore = defineStore("app", () => {
   // Reload the primary editor's doc from disk after an external change. When the
   // user has unsaved edits we surface a notice instead of clobbering their work.
   async function syncActiveDocFromDisk() {
-    if (!workspacePath.value || !currentFile.value) return;
+    const workspace = workspacePath.value;
+    const file = currentFile.value;
+    if (!workspace || !file) return;
+    flushEditor?.();
     if (isDirty.value) {
-      externalChangeNotice.value = { file: currentFile.value, at: Date.now() };
+      externalChangeNotice.value = { file, at: Date.now() };
       return;
     }
     try {
-      const disk = await api.files.read(workspacePath.value, currentFile.value);
-      if (disk != null && disk !== currentContent.value) {
+      const disk = await api.files.read(workspace, file);
+      if (workspacePath.value !== workspace || currentFile.value !== file) return;
+      flushEditor?.();
+      if (!isDirty.value && disk != null && disk !== currentContent.value) {
         currentContent.value = disk;
         editorRevision.value += 1; // remount editor with fresh content
       }
@@ -3622,6 +3641,7 @@ export const useAppStore = defineStore("app", () => {
     setStaleCommentIds,
     isDirty,
     showAiEdits,
+    showWritingReview,
     setEditorFlush,
     unsavedBuffer,
     fileIsUncommitted,

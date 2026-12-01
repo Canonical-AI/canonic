@@ -93,6 +93,13 @@ describe('collectWritingReviewIssues (local rules)', () => {
     expect(issues[0].message).toMatch(/not a definitive error/i)
   })
 
+  it('flags a simple comma splice without flagging a subordinating clause', () => {
+    const problems = (text) => issuesOf(plainDoc(text)).filter((issue) => issue.kind === 'sentence')
+    expect(problems('I was writing, she was reading.')[0]?.message).toMatch(/comma splice/i)
+    expect(problems('When I was writing, she was reading.')).toEqual([])
+    expect(problems('I was writing, and she was reading.')).toEqual([])
+  })
+
   it('does not flag a short, ordinary sentence as a run-on', () => {
     const issues = issuesOf(plainDoc('The plan is clear and short.'))
     expect(issues.filter((issue) => issue.kind === 'sentence')).toHaveLength(0)

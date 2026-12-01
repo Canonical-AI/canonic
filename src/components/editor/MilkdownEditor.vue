@@ -50,6 +50,7 @@ import EditorContextMenu from "./EditorContextMenu.vue";
 import { createInlineCompletionPlugin } from "./inline-completion/index.js";
 import { readAiMarkdown, encodeAiMarkdown } from '../../utils/ai-markdown.js';
 import { commonmarkWithAiProvenance, aiProvenanceMark, applyRawAiRanges, createAiProvenancePlugin, serializeAiRanges, withoutAiMarks, AI_VISIBLE_META } from './aiProvenancePlugin.js';
+import { createWritingReviewPlugin, WRITING_REVIEW_KEY } from "./writingReviewPlugin.js";
 import { isInTable, selectedRect } from "@milkdown/prose/tables";
 
 // Milkdown's GFM table schema splits rows into `table_header_row` and
@@ -1344,6 +1345,7 @@ const { loading, get } = useEditor((root) =>
                 linkClickPlugin,
                 findReplacePlugin(),
                 createAiProvenancePlugin(store.showAiEdits),
+                createWritingReviewPlugin(),
             ]);
             ctx.update(remarkPluginsCtx, (plugins) => [
                 ...plugins,
@@ -1396,12 +1398,16 @@ onUnmounted(() => {
     themeObserver.disconnect();
 });
 
-watch(() => store.showAiEdits, (enabled) => {
+watch([loading, () => store.showAiEdits, () => store.showWritingReview], ([isLoading, showAi, review]) => {
+    if (isLoading) return;
     get()?.action((ctx) => {
         const view = ctx.get(editorViewCtx);
-        view.dispatch(view.state.tr.setMeta(AI_VISIBLE_META, enabled).setMeta('addToHistory', false));
+        view.dispatch(view.state.tr
+            .setMeta(AI_VISIBLE_META, !!showAi)
+            .setMeta(WRITING_REVIEW_KEY, !!review)
+            .setMeta('addToHistory', false));
     });
-});
+}, { immediate: true });
 
 function dispatchHighlights(comments) {
     get()?.action((ctx) => {

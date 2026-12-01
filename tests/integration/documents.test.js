@@ -4,6 +4,7 @@ import { useAppStore } from "../../src/store/index.js";
 import { encodeAiMarkdown, readAiMarkdown } from "../../src/utils/ai-markdown.js";
 
 const mockFiles = {};
+let notifyAgentWrite;
 
 const mockApi = {
   config: {
@@ -88,6 +89,14 @@ const mockApi = {
     resetConfig: vi.fn(),
     deleteWorkspace: vi.fn(),
     getPaths: vi.fn(),
+  },
+  agentSession: {
+    onSessionStart: vi.fn(),
+    onSessionDone: vi.fn(),
+    onSessionCancel: vi.fn(),
+    onComment: vi.fn(),
+    onActivity: vi.fn(),
+    onFileSaved: (callback) => { notifyAgentWrite = callback; },
   },
   update: {
     check: vi.fn(),
@@ -226,6 +235,23 @@ describe("document CRUD", () => {
       return { success: true, oid: "deadbeef" };
     });
     expect(await store.commitFile("AI draft")).toMatchObject({ success: true });
+    expect(store.isDirty).toBe(false);
+  });
+
+  it("loads an agent write unless the user edited after the saved snapshot", async () => {
+    mockFiles["plan.md"] = "Draft:\n";
+    await store.openFile("plan.md");
+    const content = encodeAiMarkdown("Draft: blue sky", [[7, 15]]);
+    const snapshot = "Draft: my notes";
+    store.currentContent = "Draft: newer notes";
+    store.isDirty = true;
+    const event = { path: "plan.md", workspacePath: "/ws", snapshot, content };
+    notifyAgentWrite(event);
+    expect(store.currentContent).toBe("Draft: newer notes");
+    expect(store.externalChangeNotice).toMatchObject({ file: "plan.md" });
+    store.currentContent = snapshot;
+    notifyAgentWrite(event);
+    expect(store.currentContent).toBe(content);
     expect(store.isDirty).toBe(false);
   });
 

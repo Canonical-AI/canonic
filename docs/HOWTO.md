@@ -209,6 +209,15 @@ Suggestions are debounced as you type and won't fire when completions are disabl
 
 ***
 
+## Reviewing AI Edits and Writing
+
+Open **Document actions (⋯)** to toggle **Show AI edits** or **Writing review**. They work independently.
+
+* **Show AI edits** colors accepted autocomplete and changes written through Canonic's agent tools red. Regular typing and paste are not marked. If you rewrite part of a passage, the text you leave alone keeps its attribution.
+* **Writing review** checks for common filler words, long sentences, and some possible run-ons (comma splices) after you pause typing. It is a local, heuristic check, not a rewrite or an AI request.
+
+AI attribution is stored as a `canonic-ai:v1` HTML comment in the raw `.md` file. It stays with Git checkpoints and named versions without adding visible markup to rendered Markdown. Toggling either view does not edit the file or create a checkpoint. Canonic checks that the comment still matches the source before showing it; out-of-app edits and Git merges can leave the positions stale.
+
 ## Coding Agents (AI Control)
 
 The **Implementation** panel (right side) runs an external coding agent's own CLI inside an embedded terminal, so you can kick off and steer engineering work without leaving Canonic. This is the agent's real interactive session — it owns its own turns, permissions, and memory.

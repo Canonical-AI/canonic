@@ -3,14 +3,14 @@ use std::path::{Path, PathBuf};
 use tauri::Manager;
 use notify::Watcher;
 
+static APP_HANDLE: std::sync::OnceLock<tauri::AppHandle> = std::sync::OnceLock::new();
+
 pub fn app_handle() -> Option<tauri::AppHandle> {
-    static APP: std::sync::OnceLock<tauri::AppHandle> = std::sync::OnceLock::new();
-    APP.get().cloned()
+    APP_HANDLE.get().cloned()
 }
 
 pub fn set_app_handle(app: tauri::AppHandle) {
-    static APP: std::sync::OnceLock<tauri::AppHandle> = std::sync::OnceLock::new();
-    let _ = APP.set(app);
+    let _ = APP_HANDLE.set(app);
 }
 
 #[cfg(target_os = "macos")]

@@ -36,12 +36,12 @@ Enhancement suggestions are tracked as GitHub issues. When creating an enhanceme
 
 ### Pull Requests
 
-1. Fork the repo and create your branch from `main`.
+1. Fork the repo and create your branch from `dev`.
 2. If you've added code that should be tested, add tests.
-3. If you've changed APIs or features, update the documentation (`docs/REQUIREMENTS.md` or `README.md`).
+3. If you've changed APIs or features, update the documentation (`docs/specs/REQUIREMENTS.md` or `README.md`).
 4. Ensure the application runs locally without errors.
 5. Make sure your code follows the coding standards.
-6. Issue that pull request!
+6. Issue that pull request against `dev` — never `main`.
 
 ## Coding Standards
 
@@ -103,11 +103,11 @@ Common types:
 
 ### 4. Architecture & Product Requirements
 
-Before building a major feature, familiarize yourself with `docs/REQUIREMENTS.md`. It serves as the source of truth for product decisions and architectures.
+Before building a major feature, familiarize yourself with `docs/specs/REQUIREMENTS.md`. It serves as the source of truth for product decisions and architectures.
 
 * Product decisions live in the requirements document, not just in code comments.
 
-* If a requirement changes as part of your PR, update `REQUIREMENTS.md` first, then the tests, and finally the code.
+* If a requirement changes as part of your PR, update `docs/specs/REQUIREMENTS.md` first, then the tests, and finally the code.
 
 * Mark criteria `[DONE]` or `[PARTIAL]` in the document if your PR completes them.
 
@@ -156,4 +156,4 @@ Trigger **Release** from the Actions tab (workflow_dispatch) and choose the bump
 
 ## Getting Started Locally
 
-See the [README.md](./README.md) for instructions on setting up your local development environment.
+See the [README.md](../README.md) for instructions on setting up your local development environment.

@@ -2,8 +2,6 @@
 
 This is the complete usage guide for Canonic. If you're new, start at the top. If you're looking for something specific, jump to the relevant section.
 
-![2001 monkey gif - Bad Books, Good Times](https://www.startpage.com/av/proxy-image?piurl=https%3A%2F%2Fi1.wp.com%2Fbadbooksgoodtimes.com%2Fwp-content%2Fuploads%2F2017%2F03%2F2001-monkey-gif.gif%3Ffit%3D540%252C250%26ssl%3D1\&sp=1778471545Tc9e7edd86387c75b72d201ac3e6c5654cd5404dcc3d6d7cf5914396bc4727c72)
-
 ***
 
 ## Getting Started
@@ -14,7 +12,9 @@ On first launch, Canonic shows a setup screen. Fill in:
 
 * **Display name** — appears on your commits and comments
 
-* **API key** — your key for the AI provider (default: OpenRouter)
+* **API key** (optional) — your key for the AI provider (default: OpenRouter).
+  Leave it blank to use Canonic as a plain Markdown + Git editor; AI features
+  stay off until a key is configured.
 
 * **Default workspace path** — where new workspaces are created
 
@@ -260,7 +260,7 @@ Click the **Share** button in the titlebar. A modal appears letting you configur
 
   * `comment` — recipients can also leave comments (synced back to you)
 
-Click **Start sharing** to generate a link. The link uses a Cloudflare Tunnel — no server setup required.
+Click **Start sharing** to generate a link. Canonic serves the shared files from your own machine over your local network — no account or server setup, and no internet relay. Reviewers must be able to reach your machine on the same network.
 
 ### Stopping a Share Session
 
@@ -383,7 +383,9 @@ Most shortcuts use `Cmd` on macOS and `Ctrl` on Linux / Windows. Custom bindings
 
 * Make sure the share session is still active (Share button shows "Stop sharing")
 
-* The link uses Cloudflare Tunnel — requires an internet connection
+* The reviewer must be on the same network and able to reach your machine — sharing is local, not routed over the internet
+
+* Check that the port Canonic picked (13800–23799) is not blocked by your firewall
 
 **App won't open a folder**
 

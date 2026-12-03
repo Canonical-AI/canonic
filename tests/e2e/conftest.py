@@ -30,24 +30,25 @@ def artefact_dir() -> Path:
     return path
 
 
-@pytest.fixture(scope="session")
-def work_root(tmp_path_factory) -> Path:
-    return tmp_path_factory.mktemp("canonic-e2e")
+@pytest.fixture
+def work_root(tmp_path: Path) -> Path:
+    # Each case mutates files and editor state; never reuse the previous app/profile.
+    return tmp_path
 
 
-@pytest.fixture(scope="session")
+@pytest.fixture
 def workspace(work_root: Path) -> Path:
     return seed_workspace(work_root / "workspace")
 
 
-@pytest.fixture(scope="session")
+@pytest.fixture
 def config_dir(work_root: Path, workspace: Path) -> Path:
     config_dir = work_root / "config"
     seed_profile(config_dir, workspace)
     return config_dir
 
 
-@pytest.fixture(scope="session")
+@pytest.fixture
 def app(work_root: Path, workspace: Path, config_dir: Path, artefact_dir: Path):
     if sys.platform != "linux":
         pytest.skip(
@@ -70,12 +71,12 @@ def app(work_root: Path, workspace: Path, config_dir: Path, artefact_dir: Path):
         desktop.close()
 
 
-@pytest.fixture(scope="session")
+@pytest.fixture
 def review_file(workspace: Path) -> Path:
     return workspace / "Review.md"
 
 
-@pytest.fixture(scope="session")
+@pytest.fixture
 def neighbor_file(workspace: Path) -> Path:
     return workspace / "Neighbor.md"
 

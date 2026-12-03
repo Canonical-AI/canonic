@@ -1174,6 +1174,13 @@ fn start_watcher_rust(workspace_path: String) -> Result<(), String> {
     let mut watcher = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
         match res {
             Ok(event) => {
+                // A refresh walks directories and reads Markdown. Linux reports
+                // those opens/reads as access events; treating them as edits
+                // can retrigger the refresh before the editor debounce fires.
+                if let notify::EventKind::Access(access) = event.kind {
+                    use notify::event::{AccessKind, AccessMode};
+                    if !matches!(access, AccessKind::Close(AccessMode::Write)) { return; }
+                }
                 let mut git_changed = false;
                 let mut should_refresh = false;
                 

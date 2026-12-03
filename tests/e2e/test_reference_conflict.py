@@ -87,7 +87,7 @@ REF_EDITOR = (By.CSS_SELECTOR, ".ref-pane .ref-content .ProseMirror")
 # One round trip that reads everything the conflict assertions need, so the
 # external write can follow the last keystroke with as little delay as possible.
 _REF_STATE_JS = """
-(() => {
+return (() => {
   const pane = document.querySelector('.ref-pane');
   if (!pane) return null;
   const label = pane.querySelector('.ref-save-state');
@@ -114,7 +114,7 @@ _REF_STATE_JS = """
 # the text itself is typed as real key events so ProseMirror's input pipeline,
 # dirty tracking and autosave all run for real.
 _FOCUS_REF_END_JS = """
-(() => {
+return (() => {
   const el = document.querySelector('.ref-pane .ref-content .ProseMirror');
   if (!el) return false;
   el.focus();

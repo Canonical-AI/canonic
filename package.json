@@ -10,7 +10,11 @@
     "preview": "vite preview",
     "test": "vitest run",
     "test:watch": "vitest",
-    "test:coverage": "vitest run --coverage"
+    "test:coverage": "vitest run --coverage",
+    "test:local": "vitest run --no-file-parallelism",
+    "test:local:watch": "vitest --no-file-parallelism",
+    "test:unit": "vitest run tests/unit --no-file-parallelism",
+    "test:integration": "vitest run tests/integration --no-file-parallelism"
   },
   "dependencies": {
     "@milkdown/core": "^7.20.0",

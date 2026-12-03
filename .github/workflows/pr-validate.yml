@@ -11,6 +11,14 @@ on:
 env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
 
+permissions:
+  contents: read
+
+concurrency:
+  # A skipped review job must not cancel validation for a push.
+  group: pr-validate-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}-${{ github.event.review.state }}
+  cancel-in-progress: true
+
 jobs:
   test:
     # Run on pull_request events or when a review is submitted and approved
@@ -18,6 +26,7 @@ jobs:
     # Tests are cheap and catch cross-platform bugs (path separators, races,
     # lockfile contention) that a single host can't. The expensive packaging
     # build stays in the release workflow, where the version number exists.
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
@@ -34,7 +43,7 @@ jobs:
           cache: "npm"
 
       - name: Install dependencies
-        run: npm install
+        run: npm ci --no-audit --no-fund
 
       - name: Run tests
         run: npm test
@@ -44,6 +53,7 @@ jobs:
     # are what `npm test` (JS only) can't catch.
     if: github.event_name == 'pull_request' || (github.event_name == 'pull_request_review' && github.event.review.state == 'approved')
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     defaults:
       run:
         working-directory: src-tauri

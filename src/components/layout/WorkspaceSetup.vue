@@ -55,7 +55,7 @@
                     }}
                 </p>
                 <div class="action-btns">
-                    <button class="action-btn" @click="showNewWorkspace = true">
+                    <button class="action-btn" @click="error = ''; showNewWorkspace = true">
                         <FolderPlus :size="15" />
                         New workspace
                     </button>
@@ -86,7 +86,7 @@
                 </p>
             </div>
 
-            <p v-if="error" class="error">{{ error }}</p>
+            <p v-if="error && !showNewWorkspace" class="error" role="alert">{{ error }}</p>
         </div>
 
         <!-- New workspace modal -->
@@ -95,8 +95,8 @@
             class="modal-backdrop"
             @click.self="showNewWorkspace = false"
         >
-            <div class="modal">
-                <h3 class="modal-title">New workspace</h3>
+            <div class="modal" role="dialog" aria-labelledby="workspace-title">
+                <h3 class="modal-title" id="workspace-title">New workspace</h3>
 
                 <div class="field">
                     <label class="field-label">Name</label>
@@ -160,6 +160,7 @@
                     </div>
                 </div>
 
+                <p v-if="error" class="error" role="alert">{{ error }}</p>
                 <div class="modal-actions">
                     <button class="btn-ghost" @click="showNewWorkspace = false">
                         Cancel
@@ -311,8 +312,9 @@ async function createWorkspace() {
     if (!newName.value.trim() || creating.value) return;
     creating.value = true;
     try {
-        await launch(newPath.value, selectedTemplate.value);
-        showNewWorkspace.value = false;
+        if (await launch(newPath.value, selectedTemplate.value)) {
+            showNewWorkspace.value = false;
+        }
     } finally {
         creating.value = false;
     }
@@ -336,8 +338,10 @@ async function launch(path, template) {
     try {
         await store.openWorkspace(path, template);
         router.push("/workspace");
+        return true;
     } catch (err) {
-        error.value = err.message;
+        error.value = err?.message || (typeof err === "string" && err) || "Could not open this workspace. Check the location and try again.";
+        return false;
     }
 }
 

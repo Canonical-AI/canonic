@@ -17,7 +17,7 @@ import { computed, nextTick } from 'vue'
 import { useNodeViewContext } from '@prosemirror-adapter/vue'
 import { useAppStore } from '../../../store'
 
-const { node } = useNodeViewContext()
+const { node, view } = useNodeViewContext()
 const store = useAppStore()
 
 const resolvedPath = computed(() => store.fileIndex[node.value?.attrs?.name] ?? null)
@@ -29,6 +29,15 @@ const chipTitle = computed(() =>
     ? `Open ${resolvedPath.value}`
     : `Create "${node.value?.attrs?.name}"`
 )
+
+// The node view lives in a separate renderer, so it cannot rely on the
+// editor's `provide`. ProseMirror's own editability flag is the source of
+// truth: when a peer document or a reference pane is read-only, unresolved
+// chips must not create files in the local workspace.
+function canCreate() {
+  if (view?.editable === false) return false
+  return !store.peerFileContent
+}
 
 function scrollToAnchor(anchor) {
   const scroller = document.querySelector('.editor-scroll')
@@ -58,34 +67,82 @@ async function handleClick() {
   if (!name) return
 
   if (resolvedPath.value) {
-    const fromPath = store.currentFile
-    const fromName = fromPath ? fromPath.split('/').pop().replace('.md', '') : null
-    const scrollTop = document.querySelector('.editor-scroll')?.scrollTop ?? 0
-    store.navBack = fromPath ? { path: fromPath, name: fromName, scrollTop } : null
-    await store.openFile(resolvedPath.value)
-    await nextTick()
-    scrollToAnchor(node.value?.attrs?.anchor)
+    await openResolved(resolvedPath.value)
     return
   }
-  await createDoc()
+
+  // The index can lag behind the filesystem (agents, external writes). Probe
+  // the workspace before creating so an existing doc is opened instead of
+  // failing, without rewriting the shared store index from a node view.
+  const existing = await findExistingPath(name)
+  if (existing) {
+    await openResolved(existing)
+    return
+  }
+
+  if (!canCreate()) return
+  await createDoc(name)
 }
 
-async function createDoc() {
-  const name = node.value.attrs.name
-  await store.createFile(name)
+async function findExistingPath(name) {
+  if (!store.workspacePath) return null
+  const candidate = `${name}.md`
+  try {
+    const content = await window.canonic?.files?.read?.(
+      store.workspacePath,
+      candidate,
+    )
+    return content != null ? candidate : null
+  } catch {
+    return null
+  }
+}
+
+async function openResolved(path) {
+  const fromPath = store.currentFile
+  const fromName = fromPath
+    ? fromPath.split('/').pop().replace('.md', '')
+    : null
+  const scrollTop =
+    document.querySelector('.editor-scroll')?.scrollTop ?? 0
+  store.navBack = fromPath
+    ? { path: fromPath, name: fromName, scrollTop }
+    : null
+  await store.openFile(path)
+  await nextTick()
+  scrollToAnchor(node.value?.attrs?.anchor)
+}
+
+async function createDoc(name) {
+  // Capture the parent before createFile navigates to the new document;
+  // afterwards currentContent is the empty starter file.
+  const parentContent = store.currentContent || ''
+
+  try {
+    await store.createFile(name)
+  } catch (err) {
+    // A file can appear between the probe and creation (e.g. an agent write).
+    const existing = await findExistingPath(name)
+    if (existing) {
+      await openResolved(existing)
+      return
+    }
+    console.warn('[WikiLinkChip] Failed to create document:', name, err)
+    return
+  }
 
   const cfg = store.config
   const provider = cfg?.providers?.find((p) => p.id === cfg?.assistant?.providerId)
   if (provider?.apiKey) {
-    await generateContent(name, provider, cfg?.assistant?.model)
+    await generateContent(name, provider, cfg?.assistant?.model, parentContent)
   }
 }
 
-async function generateContent(name, provider, model) {
+async function generateContent(name, provider, model, parentContent) {
   try {
     window.canonic.ai.removeListeners()
-    const parentContent = store.currentContent || ''
-    const prompt = `You are helping create a new document. The user is writing a document and referenced a new document titled "${name}". Based on the context below from the parent document, write a short, useful starter template for the new document. Output only the document content in markdown, no commentary.\n\nParent document context:\n${parentContent.slice(0, 2000)}`
+    const prompt = `You are helping create a new document. The user is writing a document and referenced a new document titled "${name}". Based on the context below from the parent document, write a short, useful starter template for the new document. Output only the document content in markdown, no commentary.\n\nParent document context:\n${(parentContent || '').slice(0, 2000)}`
+
 
     const chunks = []
     window.canonic.ai.onChunk((text) => chunks.push(text))

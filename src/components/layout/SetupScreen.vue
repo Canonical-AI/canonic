@@ -10,6 +10,10 @@
             </div>
             <p class="tagline">Write. Version. Think.</p>
 
+            <p v-if="saveError" class="save-error" role="alert">
+                {{ saveError }}
+            </p>
+
             <div class="steps">
                 <!-- Step 1: Profile & API -->
                 <div v-if="step === 1" class="step">
@@ -301,7 +305,13 @@
                             @click="save"
                             :disabled="saving"
                         >
-                            {{ saving ? "Saving…" : "Get started" }}
+                            {{
+                                saving
+                                    ? "Saving…"
+                                    : saveError
+                                      ? "Try again"
+                                      : "Get started"
+                            }}
                         </button>
                     </div>
                 </div>
@@ -331,6 +341,7 @@ const step = ref(1);
 const showKey = ref(false);
 const showCompletionKey = ref(false);
 const saving = ref(false);
+const saveError = ref("");
 const errors = ref({});
 const form = reactive({
     displayName: "",
@@ -383,11 +394,16 @@ function applyPreset(p) {
 }
 
 // Pre-fill defaults from config (username, saved path, etc.)
-window.canonic.config.read().then((cfg) => {
-    if (cfg?.displayName) form.displayName = cfg.displayName;
-    if (cfg?.defaultWorkspacePath)
-        form.defaultWorkspacePath = cfg.defaultWorkspacePath;
-});
+window.canonic.config
+    .read()
+    .then((cfg) => {
+        if (cfg?.displayName) form.displayName = cfg.displayName;
+        if (cfg?.defaultWorkspacePath)
+            form.defaultWorkspacePath = cfg.defaultWorkspacePath;
+    })
+    .catch(() => {
+        // A first run with no readable config is expected; the form starts blank.
+    });
 
 const scopeOptions = [
     { value: "none", label: "Nothing", desc: "Sharing disabled by default" },
@@ -409,9 +425,14 @@ const scopeOptions = [
 ];
 
 // Pre-fill default path
-window.canonic.workspace.getDefault().then((p) => {
-    form.defaultWorkspacePath = p;
-});
+window.canonic.workspace
+    .getDefault()
+    .then((p) => {
+        form.defaultWorkspacePath = p;
+    })
+    .catch(() => {
+        // Keep the empty field; the user can type or browse to a path.
+    });
 
 function nextStep() {
     errors.value = {};
@@ -434,52 +455,88 @@ function slugify(str) {
         .slice(0, 40);
 }
 
+// Turn the bridge's failure payload into one readable sentence. The bridge may
+// answer with a string, an array of messages, or a field -> message map.
+function describeSaveError(result) {
+    const detail = result?.errors ?? result?.error;
+    if (Array.isArray(detail))
+        return detail.filter(Boolean).map(String).join(" ");
+    if (detail && typeof detail === "object")
+        return Object.values(detail).filter(Boolean).map(String).join(" ");
+    if (typeof detail === "string" && detail.trim()) return detail;
+    return "";
+}
+
 async function save() {
+    if (saving.value) return;
     saving.value = true;
-    const { completionKey, providerLabel, apiKey, baseUrl, model, ...rest } =
-        JSON.parse(JSON.stringify(form));
+    saveError.value = "";
+    errors.value = {};
 
-    const providers = [];
-    let assistantProviderId = "";
+    try {
+        const { completionKey, providerLabel, apiKey, baseUrl, model, ...rest } =
+            JSON.parse(JSON.stringify(form));
 
-    const mainLabel = (providerLabel || "Provider").trim();
-    const mainId = slugify(mainLabel) || "provider";
-    if (apiKey || baseUrl) {
-        providers.push({ id: mainId, label: mainLabel, baseUrl, apiKey });
-        assistantProviderId = mainId;
-    }
+        const providers = [];
+        let assistantProviderId = "";
 
-    let completionProviderId = "";
-    const cKey = completionKey.trim();
-    if (cKey) {
-        const codestralId = "codestral";
-        providers.push({
-            id: codestralId,
-            label: "Codestral",
-            baseUrl: "https://codestral.mistral.ai/v1",
-            apiKey: cKey,
-        });
-        completionProviderId = codestralId;
-    }
+        const mainLabel = (providerLabel || "Provider").trim();
+        const mainId = slugify(mainLabel) || "provider";
+        if (apiKey || baseUrl) {
+            providers.push({ id: mainId, label: mainLabel, baseUrl, apiKey });
+            assistantProviderId = mainId;
+        }
 
-    const configToSave = {
-        ...rest,
-        providers,
-        assistant: { providerId: assistantProviderId, model },
-        completion: {
-            enabled: !!completionProviderId,
-            providerId: completionProviderId,
-            model: "codestral-latest",
-        },
-    };
+        let completionProviderId = "";
+        const cKey = completionKey.trim();
+        if (cKey) {
+            const codestralId = "codestral";
+            providers.push({
+                id: codestralId,
+                label: "Codestral",
+                baseUrl: "https://codestral.mistral.ai/v1",
+                apiKey: cKey,
+            });
+            completionProviderId = codestralId;
+        }
 
-    const result = await store.saveConfig(configToSave);
-    saving.value = false;
-    if (result.success) {
-        emit("done");
-    } else {
-        errors.value = result.errors || {};
-        step.value = 1;
+        const configToSave = {
+            ...rest,
+            providers,
+            assistant: { providerId: assistantProviderId, model },
+            completion: {
+                enabled: !!completionProviderId,
+                providerId: completionProviderId,
+                model: "codestral-latest",
+            },
+        };
+
+        const result = await store.saveConfig(configToSave);
+        if (result?.success) {
+            emit("done");
+            return;
+        }
+
+        // Field-level validation errors must be fixed on the profile step.
+        const fieldErrors =
+            result?.errors &&
+            typeof result.errors === "object" &&
+            !Array.isArray(result.errors)
+                ? result.errors
+                : {};
+        errors.value = fieldErrors;
+        saveError.value =
+            describeSaveError(result) ||
+            "Could not save your settings. Please try again.";
+        if (Object.keys(fieldErrors).length > 0) step.value = 1;
+    } catch (err) {
+        // A rejected bridge call (permissions, full disk, IPC failure) must not
+        // leave the button stuck on "Saving…" or lose the entered settings.
+        saveError.value = err?.message
+            ? `Could not save your settings: ${err.message}`
+            : "Could not save your settings. Please try again.";
+    } finally {
+        saving.value = false;
     }
 }
 </script>
@@ -532,6 +589,17 @@ async function save() {
     color: var(--text-muted);
     font-size: 0.875rem;
     margin-bottom: 40px;
+}
+
+.save-error {
+    margin: -24px 0 24px;
+    padding: 10px 12px;
+    border: 1px solid var(--error);
+    border-radius: 8px;
+    background: color-mix(in srgb, var(--error) 12%, transparent);
+    color: var(--error);
+    font-size: 0.8125rem;
+    line-height: 1.5;
 }
 
 .step-title {

@@ -23,6 +23,15 @@ Use the targeted command during development and the full serial suite before han
 
 From the repo root run `node scripts/editor-smoke.mjs init`. Open the **printed workspace** in the desktop build under test, not a personal workspace. Open `Review.md`, add a separate final paragraph reading exactly `Desktop save verified.`, save, switch to `Neighbor.md`, quit, and reopen. Check both documents in the UI, then run `node scripts/editor-smoke.mjs verify '<printed workspace>'`. The verifier compares both files byte-for-byte without writing anything. Record the build identity and whether the UI matched after restart. Running the verifier alone proves only file contents, not how they got there.
 
+## Automated desktop E2E (Linux)
+
+`tests/e2e/` drives the compiled Tauri binary. On Linux it uses `tauri-driver` + `WebKitWebDriver` under Xvfb; on macOS `tests/e2e/macos/run.sh` runs an XCTest case against a disposable copy of the built `.app`. `tauri-driver` itself does not support macOS. See `docs/testing-desktop-e2e.md` for the platform matrix, isolation rules and CI job.
+
+```sh
+tests/e2e/macos/run.sh                      # macOS, app already built
+xvfb-run -a python -m pytest tests/e2e -v   # Linux, binary already built
+```
+
 ## Remaining release checks
 
 1. **Repeat the slow-save checks on desktop:** `integration/documents.test.js` now holds a bridge write open while editing the same or a different tab, then verifies the newer draft survives switching away and back. This covers store behavior, not recovery after a process restart.

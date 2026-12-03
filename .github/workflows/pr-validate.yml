@@ -91,5 +91,9 @@ jobs:
       - name: Clippy
         run: cargo clippy --all-targets -- -D warnings
 
-      - name: Test
-        run: cargo test
+      - name: Test native backend
+        run: cargo test --locked --workspace --all-targets
+
+      - name: Exercise opt-in mDNS discovery tests
+        run: |
+          cargo test --locked --lib discovery::tests:: -- --ignored --test-threads=1

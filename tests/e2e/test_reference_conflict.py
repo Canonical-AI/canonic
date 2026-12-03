@@ -248,8 +248,10 @@ def _type_local_edit(app) -> tuple[float, dict]:
     editor.send_keys(PANE_LOCAL_EDIT)
     typed_at = time.monotonic()
 
-    state = _ref_state(driver)
-    assert state is not None, "reference pane disappeared while typing"
+    # ProseMirror renders before Milkdown's debounced Markdown update marks the pane dirty.
+    state = WebDriverWait(driver, 5, poll_frequency=0.025).until(
+        lambda d: (s if (s := _ref_state(d)) and s["label"] == "Edited" else False)
+    )
     # Guard the two preconditions the conflict flow depends on: the keystrokes
     # must have registered as a real edit, and the pane must hold focus (that is
     # what RefDocPane requires before it marks itself dirty).

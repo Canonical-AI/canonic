@@ -535,7 +535,7 @@ jobs:
         uses: actions/checkout@v6
 
       - name: Update Homebrew Cask
-        uses: mislav/bump-homebrew-formula-action@ccf2332299a883f6af50a1d2d41e5df7904dd769 # v3
+        uses: mislav/bump-homebrew-formula-action@f865c8b0dbebd6e263cc06782a0e974c61cf12d2 # v3
         with:
           formula-name: canonic
           formula-path: Casks/canonic.rb

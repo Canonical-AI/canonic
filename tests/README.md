@@ -12,6 +12,8 @@ npm run test:local        # full JavaScript suite, one file at a time
 
 Use the targeted command during development and the full serial suite before handoff. No coverage output, native compiler or second checkout is needed for this loop. Use `npm run test:coverage` separately when investigating JS coverage; it does not measure the native backend.
 
+For a feature-by-feature summary of what was tested in the running app, what was tested only in components, and what remains unverified, see the [functional coverage report](../docs/functional-test-results.md).
+
 ## What a passing test proves
 
 - `integration/workspace-picker.test.js` mounts the real Vue picker. The store and navigation are substituted so a failed create can be retried deterministically. It does not create a real workspace.

@@ -22,7 +22,7 @@
                 <WindowControls
                     v-if="!isMac && windowControlsSide === 'left'"
                 />
-                <img src="/canonical-logo.svg" alt="" class="titlebar-logo" />
+                <img :src="'./canonical-logo.svg'" alt="" class="titlebar-logo" />
                 <span class="app-name">canonic</span>
                 <AppMenu
                     @open-settings="showSettings = true"
@@ -172,7 +172,7 @@
                 >
                     <Menu :size="16" />
                 </button>
-                <img src="/canonical-logo.svg" alt="" class="mobile-logo" />
+                <img :src="'./canonical-logo.svg'" alt="" class="mobile-logo" />
                 <span class="app-name">canonic</span>
             </div>
             <div class="mobile-header-right" @mousedown="onTitlebarRightMouseDown">

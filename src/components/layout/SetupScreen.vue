@@ -2,7 +2,7 @@
     <div class="setup-screen">
         <div class="setup-card">
             <div class="logo">
-                <img src="/canonical-logo.svg" alt="canonic" class="logo-img" />
+                <img :src="'./canonical-logo.svg'" alt="canonic" class="logo-img" />
                 <div class="logo-wordmark">
                     <span class="logo-text">canonic</span
                     ><span class="logo-dot">.ai</span>

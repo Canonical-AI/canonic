@@ -13,7 +13,7 @@
             <div class="card-header">
                 <div class="logo">
                     <img
-                        src="/canonical-logo.svg"
+                        :src="'./canonical-logo.svg'"
                         alt="canonic"
                         class="logo-img"
                     />

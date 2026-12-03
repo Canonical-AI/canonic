@@ -347,16 +347,11 @@ def _click_conflict_choice(driver, label: str) -> None:
 
 
 def _wait_for_resolution(driver) -> dict:
-    wait_until(
-        lambda: not (_ref_state(driver) or {}).get("conflicted", True),
-        timeout=20,
-        description="reference pane conflict banner to clear",
-    )
-    return wait_until(
-        lambda: (_ref_state(driver) or {}).get("label") == "Saved",
-        timeout=20,
-        description="reference pane to report the buffer as saved",
-    )
+    def resolved():
+        state = _ref_state(driver)
+        return state if state and not state["conflicted"] and state["label"] == "Saved" else False
+
+    return wait_until(resolved, timeout=20, description="reference pane to clear the conflict and report Saved")
 
 
 # ---------------------------------------------------------------------------

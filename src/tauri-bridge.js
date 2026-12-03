@@ -86,6 +86,8 @@ window.canonic = {
     getIndex: () => invoke('files_index'),
     onIndexUpdate: (cb) => addListener('files:index-update', cb),
     offIndexUpdate: () => removeListener('files:index-update'),
+    onDocExternalUpdate: (cb) => addListener('doc:external-update', cb),
+    offDocExternalUpdate: () => removeListener('doc:external-update'),
     trash: {
       delete: (workspacePath, itemPath, isDirectory) => invoke('files_trash_delete', { workspacePath, itemPath, isDirectory }),
       list: (workspacePath) => invoke('files_trash_list', { workspacePath }),

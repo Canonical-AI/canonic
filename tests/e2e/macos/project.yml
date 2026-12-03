@@ -1,0 +1,24 @@
+name: CanonicMacDesktopE2E
+options:
+  bundleIdPrefix: ai.canonic.e2e
+  deploymentTarget:
+    macOS: "14.0"
+targets:
+  CanonicMacDesktopE2ETests:
+    type: bundle.ui-testing
+    platform: macOS
+    sources:
+      - Tests
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: ai.canonic.e2e.mac.uitests
+        GENERATE_INFOPLIST_FILE: YES
+        SWIFT_VERSION: "5.0"
+schemes:
+  CanonicMacDesktopE2E:
+    build:
+      targets:
+        CanonicMacDesktopE2ETests: [test]
+    test:
+      targets:
+        - CanonicMacDesktopE2ETests

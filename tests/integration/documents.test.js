@@ -195,6 +195,34 @@ describe("document CRUD", () => {
     expect(store.currentContent).toBe("# Notes\n\nUpdated content.\n");
   });
 
+  it.each([false, true])('preserves newer edits when a slow save finishes (switch tab: %s)', async (switchTab) => {
+    await store.openFile('a.md');
+    store.currentContent = 'first draft';
+    store.isDirty = true;
+    let finishWrite;
+    mockApi.files.write.mockImplementationOnce((_, path, text) => new Promise(resolve => {
+      finishWrite = () => { mockFiles[path] = text; resolve(); };
+    }));
+    const saving = store.saveFile(store.currentContent);
+    if (switchTab) await store.openFile('b.md');
+    store.currentContent = 'newer draft';
+    store.isDirty = true;
+    finishWrite();
+    await saving;
+    expect(mockFiles['a.md']).toBe('first draft\n');
+    expect(store.currentContent).toBe('newer draft');
+    expect(store.isDirty).toBe(true);
+    expect(mockApi.search.index).toHaveBeenLastCalledWith('/ws', 'a.md', 'first draft\n');
+    await store.openFile('other.md');
+    await store.openFile(switchTab ? 'b.md' : 'a.md');
+    expect(store.currentContent).toBe('newer draft');
+    expect(store.isDirty).toBe(true);
+    if (switchTab) {
+      await store.openFile('a.md');
+      expect(store.isDirty).toBe(false);
+    }
+  });
+
   it("commitFile() commits the current file and reloads log", async () => {
     store.currentFile = "plan.md";
     mockApi.git.commit.mockResolvedValueOnce({

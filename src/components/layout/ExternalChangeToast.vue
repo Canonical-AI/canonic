@@ -1,16 +1,32 @@
 <template>
-  <div v-if="store.externalChangeNotice" class="ext-change-toast" role="status">
+  <div v-if="notice" class="ext-change-toast" role="status" aria-live="polite">
     <FileWarning :size="14" aria-hidden="true" />
     <div class="msg">
       <strong>{{ fileName }}</strong> changed on disk. Your unsaved edits are preserved.
     </div>
-    <button class="reload" @click="reload" :disabled="reloading">Reload from disk</button>
+    <button
+      v-if="isActive"
+      class="reload"
+      @click="reload"
+      :disabled="reloading"
+      title="Discard this document's unsaved edits and load the on-disk version"
+    >
+      Reload from disk
+    </button>
+    <button
+      v-else
+      class="open"
+      @click="openChangedFile"
+      title="Open the changed document (its unsaved edits are kept)"
+    >
+      Open
+    </button>
     <button class="dismiss" @click="dismiss" aria-label="Dismiss">×</button>
   </div>
 </template>
 
 <script setup>
-import { ref, computed, watch } from 'vue'
+import { ref, computed, watch, onBeforeUnmount } from 'vue'
 import { useAppStore } from '../../store'
 import { FileWarning } from 'lucide-vue-next'
 
@@ -18,10 +34,16 @@ const store = useAppStore()
 const reloading = ref(false)
 let timer = null
 
+const notice = computed(() => store.externalChangeNotice)
 const fileName = computed(() => {
-  const f = store.externalChangeNotice?.file || ''
+  const f = notice.value?.file || ''
   return f.split('/').pop() || f
 })
+// The notice outlives tab switches, so the action must follow the notice's
+// file — reloading "the active doc" here would clobber a different document.
+const isActive = computed(
+  () => !!notice.value?.file && notice.value.file === store.currentFile,
+)
 
 function dismiss() {
   store.externalChangeNotice = null
@@ -29,22 +51,40 @@ function dismiss() {
 
 async function reload() {
   if (reloading.value) return
+  const file = notice.value?.file
+  if (!file || file !== store.currentFile) return
   reloading.value = true
   try {
-    await store.reloadCurrentFromDisk()
+    const reloaded = await store.reloadCurrentFromDisk(file)
+    // Keep the toast when the reload was aborted (typing during the read, read
+    // failure) so the user can retry instead of silently losing the warning.
+    if (reloaded) dismiss()
   } finally {
     reloading.value = false
-    dismiss()
   }
 }
 
+function openChangedFile() {
+  const file = notice.value?.file
+  if (!file) return
+  // Never reload another document's bytes into the editor; opening keeps that
+  // doc's buffered edits and lets the user reconcile once it is active.
+  store.openFile(file)
+}
+
 watch(
-  () => store.externalChangeNotice?.at,
+  () => notice.value?.at,
   (at) => {
     if (timer) clearTimeout(timer)
+    timer = null
     if (at) timer = setTimeout(dismiss, 8000)
   },
 )
+
+onBeforeUnmount(() => {
+  if (timer) clearTimeout(timer)
+  timer = null
+})
 </script>
 
 <style scoped>
@@ -70,7 +110,8 @@ watch(
 .msg { flex: 1; }
 .msg strong { font-weight: 600; }
 
-.reload {
+.reload,
+.open {
   padding: 4px 10px;
   background: var(--accent, #7c8cf8);
   color: white;

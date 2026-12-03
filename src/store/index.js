@@ -1049,24 +1049,76 @@ export const useAppStore = defineStore("app", () => {
     });
   }
 
-  // Reload the primary editor's doc from disk after an external change. When the
-  // user has unsaved edits we surface a notice instead of clobbering their work.
-  async function syncActiveDocFromDisk() {
-    if (!workspacePath.value || !currentFile.value) return;
-    if (isDirty.value) {
-      externalChangeNotice.value = { file: currentFile.value, at: Date.now() };
-      return;
+  // ── External disk changes for the primary editor ──────────────────────────
+  // Every reconcile of the open doc with disk goes through syncActiveDocFromDisk().
+  // Reads are async, so each attempt carries a token plus a snapshot of the editor
+  // state, and its result is applied only if nothing moved in the meantime: no tab
+  // switch, no typing, no save, no newer reconcile. Unsaved work is never
+  // overwritten by a watcher event — at worst the user sees a reload notice.
+  let activeDocSyncSeq = 0; // bumped per reconcile; only the newest result wins
+  let docWriteEpoch = 0; // bumped when the doc is loaded/saved; invalidates in-flight reads
+  let externalSyncTimer = null;
+
+  function clearExternalNotice(filePath) {
+    const notice = externalChangeNotice.value;
+    if (notice && (!filePath || notice.file === filePath)) {
+      externalChangeNotice.value = null;
     }
-    try {
-      const disk = await api.files.read(workspacePath.value, currentFile.value);
-      if (disk != null && disk !== currentContent.value) {
-        currentContent.value = disk;
-        editorRevision.value += 1; // remount editor with fresh content
-      }
-    } catch {}
   }
 
-  let externalSyncTimer = null;
+  function showExternalNotice(filePath, reason) {
+    externalChangeNotice.value = {
+      file: filePath,
+      at: Date.now(),
+      reason: reason || "external",
+    };
+  }
+
+  /**
+   * Reconcile the active document with its on-disk copy.
+   *
+   * Clean doc  → reload content (remount editor) when disk differs.
+   * Dirty doc  → keep the buffer; show the reload notice only when disk differs.
+   * Any race  → drop the result (tab switched, user typed, save started, or a
+   *             newer reconcile superseded this one).
+   */
+  async function syncActiveDocFromDisk({ reason = "external" } = {}) {
+    const ws = workspacePath.value;
+    const file = currentFile.value;
+    if (!ws || !file) return;
+
+    const seq = ++activeDocSyncSeq;
+    const writeEpochAtStart = docWriteEpoch;
+    const contentAtStart = currentContent.value;
+
+    let disk;
+    try {
+      disk = await api.files.read(ws, file);
+    } catch {
+      return;
+    }
+
+    // Stale result: newer reconcile, doc load/save, workspace or tab switch, or
+    // the user edited while we were reading.
+    if (seq !== activeDocSyncSeq) return;
+    if (writeEpochAtStart !== docWriteEpoch) return;
+    if (workspacePath.value !== ws || currentFile.value !== file) return;
+    if (disk == null) return;
+
+    if (isDirty.value || currentContent.value !== contentAtStart) {
+      // Unsaved edits win. Only nag when disk actually disagrees with the buffer.
+      if (disk !== currentContent.value) showExternalNotice(file, reason);
+      else clearExternalNotice(file);
+      return;
+    }
+
+    if (disk !== currentContent.value) {
+      currentContent.value = disk;
+      editorRevision.value += 1; // remount editor with fresh content
+    }
+    clearExternalNotice(file);
+  }
+
   if (api.files.onIndexUpdate) {
     api.files.onIndexUpdate(async (idx) => {
       fileIndex.value = idx;
@@ -1078,8 +1130,32 @@ export const useAppStore = defineStore("app", () => {
       clearTimeout(externalSyncTimer);
       externalSyncTimer = setTimeout(() => {
         externalReloadAt.value = Date.now(); // editable panes reload (dirty-guarded)
-        syncActiveDocFromDisk();
+        syncActiveDocFromDisk({ reason: "index" });
       }, 250);
+    });
+  }
+
+  // An agent (via the MCP server) overwrote a doc. Unlike a random external edit,
+  // this is a change the user asked for, and the backend already saved + snapshotted
+  // any unsaved in-app edits to git history before overwriting. So reload the new
+  // content straight into the open editor instead of showing the external-change
+  // toast. Deterministic — fires from the write itself, not the fs watcher.
+  if (api.files.onDocExternalUpdate) {
+    api.files.onDocExternalUpdate((data) => {
+      const path = data?.path;
+      const content = data?.content;
+      if (path && path === currentFile.value && content != null) {
+        // Deterministic agent write: invalidate any watcher read in flight so it
+        // can't restore the pre-write content, then take the new content as saved.
+        activeDocSyncSeq += 1;
+        docWriteEpoch += 1;
+        currentContent.value = content;
+        isDirty.value = false;
+        clearUnsaved(path);
+        clearExternalNotice(path);
+        editorRevision.value += 1; // remount editor with fresh content
+      }
+      externalReloadAt.value = Date.now(); // reference panes reload too
     });
   }
 
@@ -1089,6 +1165,11 @@ export const useAppStore = defineStore("app", () => {
       if (currentFile.value) {
         checkFileStatus();
         loadCommitLog();
+        // Checkout/merge rewrites files on disk without always emitting
+        // files:index-update, so reconcile the open doc here too or the editor
+        // stays stale (and shows "Saved" for content that is no longer on disk).
+        externalReloadAt.value = Date.now(); // reference panes reload (dirty-guarded)
+        syncActiveDocFromDisk({ reason: "branch" });
       }
     });
   }
@@ -1526,15 +1607,46 @@ export const useAppStore = defineStore("app", () => {
     delete unsavedBuffer[filePath];
   }
 
-  async function reloadCurrentFromDisk() {
-    if (!workspacePath.value || !currentFile.value) return;
-    const disk = await api.files.read(workspacePath.value, currentFile.value);
-    if (disk == null) return;
+  /**
+   * Explicit "reload from disk" (the external-change toast).
+   *
+   * Targets the file the notice names, never "whatever tab is active now": the
+   * notice outlives tab switches, and loading another doc's bytes into the
+   * editor would corrupt it. When the named doc isn't active we leave its
+   * buffered edits untouched and report that nothing was reloaded.
+   *
+   * @returns {Promise<boolean>} true when the active editor was reloaded.
+   */
+  async function reloadCurrentFromDisk(filePath = null) {
+    const ws = workspacePath.value;
+    const target =
+      filePath || externalChangeNotice.value?.file || currentFile.value;
+    if (!ws || !target) return false;
+    if (target !== currentFile.value) return false;
+
+    const seq = ++activeDocSyncSeq;
+    const writeEpochAtStart = docWriteEpoch;
+    const contentAtStart = currentContent.value;
+
+    let disk;
+    try {
+      disk = await api.files.read(ws, target);
+    } catch {
+      return false;
+    }
+    if (seq !== activeDocSyncSeq) return false;
+    if (writeEpochAtStart !== docWriteEpoch) return false;
+    if (workspacePath.value !== ws || currentFile.value !== target) return false;
+    if (disk == null) return false;
+    // The user kept typing while we read — their newer text wins, toast stays.
+    if (currentContent.value !== contentAtStart) return false;
+
     currentContent.value = disk;
     isDirty.value = false;
-    clearUnsaved(currentFile.value);
-    externalChangeNotice.value = null;
+    clearUnsaved(target);
+    clearExternalNotice(target);
     editorRevision.value += 1;
+    return true;
   }
 
   // ==========================================
@@ -1620,6 +1732,10 @@ export const useAppStore = defineStore("app", () => {
       unsavedBuffer[currentFile.value] = currentContent.value;
     }
 
+    // A doc load supersedes any watcher read still in flight for the old doc.
+    activeDocSyncSeq += 1;
+    docWriteEpoch += 1;
+
     // Clear peer file if we're opening a local one
     if (peerFileContent.value) {
       openPeerFile(null);
@@ -1649,6 +1765,7 @@ export const useAppStore = defineStore("app", () => {
       currentContent.value = diskContent || "";
       isDirty.value = false;
     }
+    docWriteEpoch += 1; // content now reflects this load, not an earlier read
 
     await loadComments();
     if (workspacePath.value) {
@@ -1674,15 +1791,29 @@ export const useAppStore = defineStore("app", () => {
   }
 
   async function saveFile(content) {
-    if (!currentFile.value) return;
+    const workspace = workspacePath.value;
+    const file = currentFile.value;
+    if (!file) return;
+    const editorAtStart = currentContent.value;
     const normalized = normalizeMarkdown(content);
-    await api.files.write(workspacePath.value, currentFile.value, normalized);
-    currentContent.value = normalized;
-    isDirty.value = false;
-    clearUnsaved(currentFile.value);
-    if (workspacePath.value) {
-      api.search.index(workspacePath.value, currentFile.value, content);
-      await checkFileStatus();
+    // A save supersedes watcher reads: anything read before the write landed is
+    // stale and must not be applied on top of the saved content.
+    docWriteEpoch += 1;
+    await api.files.write(workspace, file, normalized);
+    docWriteEpoch += 1;
+    if (workspacePath.value !== workspace) return;
+
+    // A completed write acknowledges this snapshot, not later typing or another tab.
+    if (currentFile.value === file && currentContent.value === editorAtStart) {
+      currentContent.value = normalized;
+      isDirty.value = false;
+      clearUnsaved(file);
+    } else if (currentFile.value !== file && unsavedBuffer[file] === content) {
+      clearUnsaved(file);
+    }
+    if (workspace) {
+      api.search.index(workspace, file, normalized);
+      if (currentFile.value === file) await checkFileStatus();
     }
   }
 

@@ -250,7 +250,9 @@ class DesktopApp:
             selection.addRange(range);
             """,
         )
-        editor.send_keys("\n" + text)
+        from selenium.webdriver.common.keys import Keys
+        editor.send_keys(Keys.ENTER)
+        editor.send_keys(text)
 
     def screenshot(self, path: Path) -> None:
         if self.driver is None:

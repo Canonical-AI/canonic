@@ -519,11 +519,13 @@ watch(
 function onContentUpdate(markdown) {
     localContent.value = markdown;
     if (!editorInitialized.value) {
-        // First emission is the editor's init serialization (remark may normalize whitespace,
-        // escape sequences, etc.) — accept it as the new baseline without marking dirty.
+        // Milkdown can batch the first user input into its first notification.
+        // Only accept a background serialization as an untouched baseline.
         editorInitialized.value = true;
-        store.currentContent = markdown;
-        return;
+        if (!editorHasFocus()) {
+            store.currentContent = markdown;
+            return;
+        }
     }
 
     if (markdown !== store.currentContent) {

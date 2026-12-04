@@ -9,31 +9,28 @@ IPC bridge directly and nothing is mocked.
 
 Two details come straight from the app source:
 
-* ``Editor.confirmDelete`` (``src/components/editor/Editor.vue``) calls
-  ``window.confirm``.  ``tauri-plugin-dialog`` 2.7.1 injects ``init-iife.js``,
-  which replaces it with an async call to the unregistered
-  ``plugin:dialog|confirm`` command, so the test accepts either a real
-  WebDriver alert or the in-app ``ConfirmModal`` and fails with a precise
-  message if Delete proceeds with no prompt at all.
+* Every delete path (editor action menu, tree row action, Ctrl+D) asks through
+  the in-app ``ConfirmModal`` (``store.confirmDelete`` /
+  ``store.confirmTrashFocused``).  ``window.confirm`` is deliberately not used:
+  ``tauri-plugin-dialog`` 2.7.1 injects ``init-iife.js``, which replaces it with
+  an async call to ``plugin:dialog|confirm``; testing that Promise for truthiness
+  makes the delete run before the user answers, so Cancel could never win.
 * ``files_new`` (``src-tauri/src/commands.rs``) writes exactly ``# <title>\\n``
   and the serializer round trip adds a blank line before the typed paragraph,
-  so the expected bytes are asserted exactly at each step.
+  so the expected bytes are asserted exactly at each step.  Delete moves the
+  document into the workspace Trash (``.canonic/trash/entries/<id>/payload``)
+  rather than unlinking it, so Restore can return the same bytes.
 
 The neighbouring ``Neighbor.md`` is compared byte-for-byte throughout, and the
-Git checkpoint count must not move (saving is not committing).
+Git checkpoint count must not move (saving and trashing are not committing).
 """
 
 from __future__ import annotations
 
 import subprocess
-import time
 from pathlib import Path
 
 import pytest
-from selenium.common.exceptions import (
-    NoAlertPresentException,
-    UnexpectedAlertPresentException,
-)
 from selenium.webdriver.common.action_chains import ActionChains
 from selenium.webdriver.common.by import By
 from selenium.webdriver.support import expected_conditions as EC
@@ -49,6 +46,8 @@ BODY = "Desktop lifecycle verified."
 NEW_DOC_BYTES = f"# {DOC}\n".encode("utf-8")
 SAVED_BYTES = f"# {DOC}\n\n{BODY}\n".encode("utf-8")
 NEIGHBOR_BYTES = NEIGHBOR_SEED.encode("utf-8")
+
+TRASH_ENTRIES = Path(".canonic") / "trash" / "entries"
 
 # Stable anchors from src/components; one edit here if markup moves.
 NEW_DOC_BUTTON = (
@@ -88,6 +87,20 @@ def _commit_count(workspace: Path) -> str:
     ).stdout.strip()
 
 
+def _trash_entries(workspace: Path) -> list[Path]:
+    """Workspace Trash entries on disk (hidden from the file tree by design).
+
+    ``.staging-*`` directories are only left behind when a rollback could not
+    run and are never live entries, so they are not counted.
+    """
+    entries = workspace / TRASH_ENTRIES
+    if not entries.is_dir():
+        return []
+    return sorted(
+        p for p in entries.iterdir() if p.is_dir() and not p.name.startswith(".")
+    )
+
+
 def _tree_node(name: str) -> tuple[str, str]:
     return By.XPATH, TREE_NODE_BY_LABEL.format(name=name)
 
@@ -117,71 +130,39 @@ def _hover(driver, element) -> None:
 
 
 def _delete_and_resolve(app, document: Path, *, accept: bool) -> str:
-    """Open the document action menu, click Delete, and answer the prompt.
+    """Open the document action menu, click Delete, and answer ConfirmModal.
 
-    ``Editor.confirmDelete`` currently calls ``window.confirm``.  That is a
-    native WebDriver alert only while the webview's own confirm is intact;
-    ``tauri-plugin-dialog`` 2.7.1 replaces it with an async call to the removed
-    ``plugin:dialog|confirm`` command, so the test also accepts the in-app
-    ``ConfirmModal`` and fails immediately if the document disappears with no
-    prompt at all.
-
-    Returns the prompt text so the caller can assert it names this document.
+    Returns the dialog text so the caller can assert it names this document.
+    Fails immediately if the document disappears without a confirmation, which
+    is exactly what a truthiness-tested ``window.confirm`` Promise did.
     """
     driver = app.driver
     driver.find_element(*ACTION_MENU).click()
     WebDriverWait(driver, 10).until(lambda d: d.find_elements(*DELETE_ITEM))
-    delete_item = driver.find_element(*DELETE_ITEM)
-    # A blocking dialog can stall the click response; schedule the real click
-    # on the event loop and resolve the prompt from this thread instead.
-    try:
-        driver.execute_script("setTimeout(() => arguments[0].click(), 50)", delete_item)
-    except UnexpectedAlertPresentException:
-        pass
+    driver.find_element(*DELETE_ITEM).click()
 
-    deadline = time.monotonic() + 10
-    while time.monotonic() < deadline:
-        try:
-            alert = driver.switch_to.alert
-        except NoAlertPresentException:
-            alert = None
-        if alert is not None:
-            prompt = alert.text
-            if accept:
-                alert.accept()
-            else:
-                alert.dismiss()
-            return prompt
+    dialog = WebDriverWait(driver, 10).until(
+        lambda d: d.find_elements(*CONFIRM_DIALOG)
+    )[0]
+    prompt = dialog.text
+    if not accept:
+        assert dialog.find_elements(
+            By.CSS_SELECTOR, ".modal-actions .btn-ghost"
+        ), "Cancel affordance must be present in the confirmation"
+    selector = ".modal-actions .btn-primary" if accept else ".modal-actions .btn-ghost"
+    dialog.find_element(By.CSS_SELECTOR, selector).click()
 
-        dialogs = driver.find_elements(*CONFIRM_DIALOG)
-        if dialogs:
-            dialog = dialogs[0]
-            prompt = dialog.text
-            selector = (
-                ".modal-actions .btn-primary"
-                if accept
-                else ".modal-actions .btn-ghost"
-            )
-            dialog.find_element(By.CSS_SELECTOR, selector).click()
-            return prompt
-
-        if not document.exists():
-            pytest.fail(
-                "Delete removed the document with no confirmation prompt. "
-                "tauri-plugin-dialog 2.7.1's init-iife.js replaces window.confirm "
-                "with an async plugin:dialog|confirm call that is not registered, "
-                "so the returned Promise is truthy and Editor.confirmDelete "
-                "proceeds without asking."
-            )
-        time.sleep(0.1)
-
-    pytest.fail(
-        "Delete showed no confirmation prompt (native alert or in-app "
-        "ConfirmModal). Editor.confirmDelete uses window.confirm, which "
-        "tauri-plugin-dialog 2.7.1 replaces with an async "
-        "plugin:dialog|confirm call; that command is not registered, so the "
-        "Promise is truthy and the delete proceeds without asking."
+    wait_until(
+        lambda: not driver.find_elements(*CONFIRM_DIALOG),
+        timeout=10,
+        description="ConfirmModal to close after answering",
     )
+    if not document.exists() and not accept:
+        pytest.fail(
+            "Delete removed the document even though Cancel was clicked: the "
+            "confirmation was answered before the user decided."
+        )
+    return prompt
 
 
 def test_create_save_cancel_trash_restore_and_reopen_document(
@@ -255,7 +236,9 @@ def test_create_save_cancel_trash_restore_and_reopen_document(
     assert _title(driver) == DOC
     assert driver.find_elements(*node)
     assert driver.find_elements(*TRASH_BIN) == [], "Cancel must not add a trash entry"
+    assert _trash_entries(workspace) == [], "Cancel must not stage anything on disk"
     assert neighbor_file.read_bytes() == NEIGHBOR_BYTES
+    assert _commit_count(workspace) == commits_before
 
     # ── 4. Trash: accept the prompt, file leaves the tree and editor ───────
     prompt = _delete_and_resolve(app, document, accept=True)
@@ -273,15 +256,22 @@ def test_create_save_cancel_trash_restore_and_reopen_document(
     empty = WebDriverWait(driver, 20).until(EC.visibility_of_element_located(EMPTY_STATE))
     assert "Open a document" in empty.text
     assert neighbor_file.read_bytes() == NEIGHBOR_BYTES
+    assert _commit_count(workspace) == commits_before
+
+    # The item is moved, not unlinked: one recoverable entry with a payload.
+    entries = wait_until(
+        lambda: _trash_entries(workspace) or None,
+        timeout=20,
+        description="the workspace Trash to hold the deleted document",
+    )
+    assert len(entries) == 1, entries
+    assert (entries[0] / "payload").is_file()
+    assert (entries[0] / "meta.json").is_file()
 
     wait_until(
         lambda: driver.find_elements(*TRASH_BIN),
         timeout=20,
-        description=(
-            "the sidebar Trash bin to list the deleted document "
-            "(files_trash_list in src-tauri/src/commands.rs returns [] and "
-            "files_trash_restore is a no-op, so this is a native-backend bug)"
-        ),
+        description="the sidebar Trash bin to list the deleted document",
     )
 
     # ── 5. Restore from Trash: same bytes come back ────────────────────────
@@ -316,16 +306,28 @@ def test_create_save_cancel_trash_restore_and_reopen_document(
         timeout=10,
         description="the Trash bin to empty after Restore",
     )
+    assert _trash_entries(workspace) == [], "Restore must consume the Trash entry"
+    assert neighbor_file.read_bytes() == NEIGHBOR_BYTES
+    assert _commit_count(workspace) == commits_before
     app.open_document(DOC_FILE)
+    wait_until(
+        lambda: BODY in _editor_text(app),
+        timeout=20,
+        description="the restored document to render its saved paragraph",
+    )
     restored = _editor_text(app)
     assert DOC in restored and restored.count(BODY) == 1
-    assert neighbor_file.read_bytes() == NEIGHBOR_BYTES
 
     # ── 6. Restart -> reopen: content came from disk, not memory ───────────
     app.restart()
     app.wait_for_workspace()
     driver = app.driver
     app.open_document(DOC_FILE)
+    wait_until(
+        lambda: BODY in _editor_text(app),
+        timeout=20,
+        description="the reopened document to render after restart",
+    )
     reopened = _editor_text(app)
     assert DOC in reopened
     assert reopened.count(BODY) == 1

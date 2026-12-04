@@ -336,11 +336,12 @@ async function doMove(dirPath) {
     await store.moveFile(store.currentFile, dirPath);
 }
 
-function confirmDelete() {
+async function confirmDelete() {
     closeActionMenu();
-    const name = store.currentFile.split("/").pop() || store.currentFile;
-    if (!window.confirm(`Delete "${name}"? This moves it to the trash.`)) return;
-    store.deleteFile(store.currentFile);
+    // ConfirmModal (store.confirm) — window.confirm is replaced at runtime by
+    // tauri-plugin-dialog with an async native call, so its Promise is truthy
+    // and the delete would run before the user answered.
+    await store.confirmDelete(store.currentFile);
 }
 
 function closeActionMenu() {

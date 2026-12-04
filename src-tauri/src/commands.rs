@@ -1345,9 +1345,6 @@ fn trash_entry_exists(path: &Path) -> bool {
 /// final component, so this is the check the trash applies wherever it wants
 /// to know whether a directory is real.
 fn trash_is_link_like(md: &std::fs::Metadata) -> bool {
-    if md.file_type().is_symlink() {
-        return true;
-    }
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
@@ -1356,7 +1353,7 @@ fn trash_is_link_like(md: &std::fs::Metadata) -> bool {
             return true;
         }
     }
-    false
+    md.file_type().is_symlink()
 }
 
 fn trash_workspace_base(workspace_path: &str) -> Result<PathBuf, String> {

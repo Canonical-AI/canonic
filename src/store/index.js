@@ -3,6 +3,7 @@ import { ref, reactive, computed, watch } from "vue";
 import demoConfig from "../demo/config.json";
 import { storage } from "../utils/storage.js";
 import { normalizeAiMarkdown, readAiMarkdown, replaceAiMarkdown } from "../utils/ai-markdown.js";
+import { isTrailingBlankOnly } from "../utils/editor-content.js";
 
 export const useAppStore = defineStore("app", () => {
   // ==========================================
@@ -1099,6 +1100,13 @@ export const useAppStore = defineStore("app", () => {
   let docWriteEpoch = 0; // bumped when the doc is loaded/saved; invalidates in-flight reads
   let externalSyncTimer = null;
 
+  // Milkdown serializes every document with a synthetic trailing paragraph, so
+  // a clean buffer can differ from disk by one blank line while the file on
+  // disk never changed. Treat that as equality: comparing raw strings made a
+  // freshly created document reconcile as an external edit a moment after it
+  // opened, which remounted the editor mid-typing and dropped the keystroke.
+  const sameDocText = (a, b) => a === b || isTrailingBlankOnly(a, b);
+
   function clearExternalNotice(filePath) {
     const notice = externalChangeNotice.value;
     if (notice && (!filePath || notice.file === filePath)) {
@@ -1147,14 +1155,14 @@ export const useAppStore = defineStore("app", () => {
     if (disk == null) return;
     flushEditor?.();
 
-    if (isDirty.value || currentContent.value !== contentAtStart) {
+    if (isDirty.value || !sameDocText(currentContent.value, contentAtStart)) {
       // Unsaved edits win. Only nag when disk actually disagrees with the buffer.
-      if (disk !== currentContent.value) showExternalNotice(file, reason);
+      if (!sameDocText(disk, currentContent.value)) showExternalNotice(file, reason);
       else clearExternalNotice(file);
       return;
     }
 
-    if (disk !== currentContent.value) {
+    if (!sameDocText(disk, currentContent.value)) {
       currentContent.value = disk;
       editorRevision.value += 1; // remount editor with fresh content
     }

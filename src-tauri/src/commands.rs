@@ -1278,26 +1278,792 @@ pub fn files_index() -> Result<Value, String> {
     Ok(Value::Object(index))
 }
 
+// --- Workspace Trash (recoverable soft delete) ---
+//
+// A deleted item is *moved* — never copied or unlinked — into a hidden,
+// workspace-scoped trash:
+//
+//   <workspace>/.canonic/trash/entries/<uuid>/meta.json   (original path, kind, time)
+//   <workspace>/.canonic/trash/entries/<uuid>/payload     (the item, as-is)
+//
+// Source and destination live on the same filesystem, so the move is a single
+// atomic rename: the item is either intact in the workspace or intact in the
+// trash. Each entry carries its own metadata, so there is no shared manifest to
+// corrupt, and purge removes exactly one requested entry.
+//
+// Metadata is written (and flushed) *before* the payload moves. A crash can
+// therefore never leave the only copy of an item inside an entry the bin
+// cannot describe: either the source is still in place, or the entry already
+// has both files. Listing ignores entries missing either half, so partial
+// entries never surface as ghosts. Because the payload moves last, a failed
+// move needs no rollback at all: the source was never touched.
+//
+// Every path inside the trash is treated as hostile input: `.canonic`,
+// `.canonic/trash`, `entries`, each entry directory and each `meta.json` must
+// be real (never a symlink or reparse point), and the trash never follows one
+// while creating, reading, restoring or purging.
+
+const TRASH_REL_DIR: &str = ".canonic/trash";
+const TRASH_ENTRIES_DIR: &str = "entries";
+const TRASH_PAYLOAD: &str = "payload";
+const TRASH_META: &str = "meta.json";
+const TRASH_META_TMP: &str = "meta.json.tmp";
+
+#[cfg(target_os = "windows")]
+#[link(name = "kernel32")]
+extern "system" {
+    fn MoveFileExW(from: *const u16, to: *const u16, flags: u32) -> i32;
+}
+
+/// Lexical half of path validation: no absolute paths, no `..` components.
+fn trash_lexically_safe(relative_path: &str) -> Result<(), String> {
+    if relative_path.is_empty() {
+        return Err("Empty path".to_string());
+    }
+    for comp in Path::new(relative_path).components() {
+        match comp {
+            std::path::Component::ParentDir => {
+                return Err("Directory traversal escape blocked!".to_string())
+            }
+            std::path::Component::Prefix(_) | std::path::Component::RootDir => {
+                return Err("Absolute paths are not allowed".to_string())
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// `Path::exists`/`is_dir` follow symlinks; the trash must reason about the
+/// entry itself (a symlink is a legitimate thing to trash and restore).
+fn trash_entry_exists(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok()
+}
+
+/// True when the path itself is a symlink or another reparse point (Windows
+/// directory junctions, mount points). `symlink_metadata` never follows the
+/// final component, so this is the check the trash applies wherever it wants
+/// to know whether a directory is real.
+fn trash_is_link_like(md: &std::fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if md.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return true;
+        }
+    }
+    md.file_type().is_symlink()
+}
+
+fn trash_workspace_base(workspace_path: &str) -> Result<PathBuf, String> {
+    Path::new(workspace_path)
+        .canonicalize()
+        .map_err(|e| format!("Invalid workspace root: {}", e))
+}
+
+fn trash_root_parts() -> impl Iterator<Item = &'static str> {
+    TRASH_REL_DIR
+        .split('/')
+        .chain(std::iter::once(TRASH_ENTRIES_DIR))
+}
+
+/// Create `dir` when missing and prove it is a real directory. Creation is
+/// component-by-component (never `create_dir_all`, which follows a symlinked
+/// ancestor) and re-inspected afterwards, so a workspace that pre-creates
+/// `.canonic`, `.canonic/trash` or `entries` as a link cannot redirect the
+/// trash somewhere else.
+fn trash_ensure_dir(dir: &Path) -> Result<(), String> {
+    match std::fs::symlink_metadata(dir) {
+        Ok(md) => {
+            if trash_is_link_like(&md) || !md.file_type().is_dir() {
+                return Err(format!(
+                    "Refusing to use {}: not a real directory",
+                    dir.display()
+                ));
+            }
+            Ok(())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            match std::fs::create_dir(dir) {
+                Ok(()) => {}
+                // Lost a creation race: the re-inspection below still applies.
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(format!("Cannot create {}: {}", dir.display(), e)),
+            }
+            let md = std::fs::symlink_metadata(dir)
+                .map_err(|e| format!("Cannot inspect {}: {}", dir.display(), e))?;
+            if trash_is_link_like(&md) || !md.file_type().is_dir() {
+                return Err(format!(
+                    "Refusing to use {}: not a real directory",
+                    dir.display()
+                ));
+            }
+            Ok(())
+        }
+        Err(e) => Err(format!("Cannot inspect {}: {}", dir.display(), e)),
+    }
+}
+
+/// Resolve the existing entries root, or `None` when the workspace simply has
+/// no trash yet. An unsafe chain (symlink/reparse point/non-directory) is an
+/// error, never something to walk through.
+fn trash_existing_root(base: &Path) -> Result<Option<PathBuf>, String> {
+    let mut cur = base.to_path_buf();
+    for part in trash_root_parts() {
+        cur.push(part);
+        match std::fs::symlink_metadata(&cur) {
+            Ok(md) => {
+                if trash_is_link_like(&md) || !md.file_type().is_dir() {
+                    return Err(format!(
+                        "Refusing to use {}: not a real directory",
+                        cur.display()
+                    ));
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(format!("Cannot inspect {}: {}", cur.display(), e)),
+        }
+    }
+    Ok(Some(cur))
+}
+
+/// Create-if-needed variant used by delete. See `trash_existing_root` for the
+/// read-only callers.
+fn trash_root(base: &Path) -> Result<PathBuf, String> {
+    let mut cur = base.to_path_buf();
+    for part in trash_root_parts() {
+        cur.push(part);
+        trash_ensure_dir(&cur)?;
+    }
+    Ok(cur)
+}
+
+/// Split a workspace-relative path into (canonical parent inside the
+/// workspace, final file name) without following a symlink in the final
+/// component. Intermediate components are resolved by `safe_join`, which
+/// refuses anything that escapes the workspace through a symlink.
+fn trash_split_parent(base: &Path, relative_path: &str) -> Result<(PathBuf, std::ffi::OsString), String> {
+    trash_lexically_safe(relative_path)?;
+    let rel = Path::new(relative_path);
+    let name = rel
+        .file_name()
+        .ok_or_else(|| "Invalid item path".to_string())?
+        .to_os_string();
+    let parent_rel = match rel.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p.to_string_lossy().to_string(),
+        _ => String::new(),
+    };
+    let parent = if parent_rel.is_empty() {
+        base.to_path_buf()
+    } else {
+        safe_join(base, &parent_rel)?
+    };
+    Ok((parent, name))
+}
+
+/// `.canonic` holds app state (this trash included) and `.git` is version
+/// control internals: trashing either would make the trash unrecoverable.
+/// Compared case-insensitively because macOS/Windows volumes are normally
+/// case-insensitive, where `.CANONIC` *is* `.canonic`.
+fn trash_path_is_reserved(relative_path: &str) -> bool {
+    match Path::new(relative_path).components().next() {
+        Some(std::path::Component::Normal(part)) => {
+            let part = part.to_string_lossy();
+            part.eq_ignore_ascii_case(".canonic") || part.eq_ignore_ascii_case(".git")
+        }
+        _ => false,
+    }
+}
+
+/// Reserved check against a resolved path: a symlink alias can name an
+/// allowed directory while pointing into `.canonic` or `.git`, so compare the
+/// first component after resolving the parent.
+fn trash_resolved_path_is_reserved(base: &Path, resolved: &Path) -> bool {
+    let rel = match resolved.strip_prefix(base) {
+        Ok(rel) => rel,
+        // Not inside the workspace: never trashable.
+        Err(_) => return true,
+    };
+    match rel.components().next() {
+        Some(std::path::Component::Normal(part)) => {
+            let part = part.to_string_lossy();
+            part.eq_ignore_ascii_case(".canonic") || part.eq_ignore_ascii_case(".git")
+        }
+        _ => false,
+    }
+}
+
+fn trash_resolve_source(base: &Path, item_path: &str) -> Result<PathBuf, String> {
+    if trash_path_is_reserved(item_path) {
+        return Err("This location cannot be moved to Trash".to_string());
+    }
+    let (parent, name) = trash_split_parent(base, item_path)?;
+    let source = parent.join(name);
+    if source == *base {
+        return Err("Cannot move the workspace root to Trash".to_string());
+    }
+    // Canonical counterpart to the lexical check above: `alias -> .canonic`
+    // spells neither name, but resolving the parent lands inside it, where a
+    // delete would eat app state (or the trash itself).
+    if trash_resolved_path_is_reserved(base, &source) {
+        return Err("This location cannot be moved to Trash".to_string());
+    }
+    if !trash_entry_exists(&source) {
+        return Err(format!("Item not found: {}", item_path));
+    }
+    Ok(source)
+}
+
+/// Resolve the restore destination, creating missing parent directories one
+/// component at a time and refusing to step through a symlink or reparse
+/// point. A plain `create_dir_all` would happily create directories outside
+/// the workspace through a planted link before the containment check ran.
+fn trash_resolve_restore_target(base: &Path, original_path: &str) -> Result<PathBuf, String> {
+    if trash_path_is_reserved(original_path) {
+        return Err("Refusing to restore into a reserved directory".to_string());
+    }
+    trash_lexically_safe(original_path)?;
+    let rel = Path::new(original_path);
+    let name = rel
+        .file_name()
+        .ok_or_else(|| "Invalid restore path".to_string())?
+        .to_os_string();
+    if name.is_empty() || name == std::ffi::OsStr::new(".") || name == std::ffi::OsStr::new("..") {
+        return Err("Invalid restore path".to_string());
+    }
+    let parent_rel = match rel.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p.to_string_lossy().to_string(),
+        _ => String::new(),
+    };
+
+    let mut parent = base.to_path_buf();
+    if !parent_rel.is_empty() {
+        for comp in Path::new(&parent_rel).components() {
+            match comp {
+                std::path::Component::Normal(part) => {
+                    parent.push(part);
+                    parent = trash_restore_step(base, &parent)?;
+                }
+                std::path::Component::CurDir => {}
+                _ => return Err("Invalid restore path".to_string()),
+            }
+        }
+    }
+    // Every existing component was resolved and proven to stay inside the
+    // workspace; missing ones were created as real directories.
+    if !parent.starts_with(base) {
+        return Err("Restore path escapes the workspace".to_string());
+    }
+    Ok(parent.join(name))
+}
+
+/// Advance one component of a restore path. A missing component is created as
+/// a real directory (never through a link); an existing one must resolve to a
+/// directory inside the workspace. Symlinked folders that stay inside the
+/// workspace are a legitimate way to organize notes, so they are followed;
+/// anything escaping it is refused before a single directory is created on
+/// the far side.
+fn trash_restore_step(base: &Path, cur: &Path) -> Result<PathBuf, String> {
+    match std::fs::symlink_metadata(cur) {
+        Ok(md) => {
+            if !trash_is_link_like(&md) && !md.file_type().is_dir() {
+                return Err(format!(
+                    "Cannot restore into {}: not a directory",
+                    cur.display()
+                ));
+            }
+            let resolved = cur
+                .canonicalize()
+                .map_err(|e| format!("Invalid restore path: {}", e))?;
+            if !resolved.starts_with(base) {
+                return Err("Restore path escapes the workspace".to_string());
+            }
+            if !resolved.is_dir() {
+                return Err(format!(
+                    "Cannot restore into {}: not a directory",
+                    cur.display()
+                ));
+            }
+            Ok(resolved)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            match std::fs::create_dir(cur) {
+                Ok(()) => {}
+                // Lost a creation race: the re-inspection below decides.
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(e) => {
+                    return Err(format!("Cannot recreate {}: {}", cur.display(), e))
+                }
+            }
+            let md = std::fs::symlink_metadata(cur)
+                .map_err(|e| format!("Invalid restore path: {}", e))?;
+            if trash_is_link_like(&md) || !md.file_type().is_dir() {
+                return Err(format!(
+                    "Refusing to restore through {}: not a real directory",
+                    cur.display()
+                ));
+            }
+            Ok(cur.to_path_buf())
+        }
+        Err(e) => Err(format!("Invalid restore path: {}", e)),
+    }
+}
+
+fn trash_validate_id(id: &str) -> Result<(), String> {
+    if id.is_empty()
+        || id.len() > 64
+        || !id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-')
+    {
+        return Err("Invalid Trash item id".to_string());
+    }
+    Ok(())
+}
+
+fn trash_entry_dir(entries: &Path, id: &str) -> Result<PathBuf, String> {
+    trash_validate_id(id)?;
+    let dir = entries.join(id);
+    let md = std::fs::symlink_metadata(&dir).map_err(|_| "Trash item not found".to_string())?;
+    if trash_is_link_like(&md) || !md.file_type().is_dir() {
+        return Err("Invalid Trash item".to_string());
+    }
+    Ok(dir)
+}
+
+/// Open a file for reading without following a final-component symlink or
+/// reparse point. Entry metadata is read through this so a symlinked
+/// `meta.json` can neither expose another file's contents nor make an entry
+/// look valid.
+fn trash_open_nofollow(path: &Path) -> Result<std::fs::File, String> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let file = opts
+        .open(path)
+        .map_err(|e| format!("Unreadable Trash entry: {}", e))?;
+    let md = file
+        .metadata()
+        .map_err(|e| format!("Unreadable Trash entry: {}", e))?;
+    if !md.is_file() || trash_is_link_like(&md) {
+        return Err("Unreadable Trash entry: not a regular file".to_string());
+    }
+    Ok(file)
+}
+
+fn trash_read_meta(dir: &Path) -> Result<Value, String> {
+    use std::io::Read;
+    let mut file = trash_open_nofollow(&dir.join(TRASH_META))?;
+    let mut raw = String::new();
+    file.read_to_string(&mut raw)
+        .map_err(|e| format!("Unreadable Trash entry: {}", e))?;
+    serde_json::from_str(&raw).map_err(|e| format!("Invalid Trash entry: {}", e))
+}
+
+/// Best-effort directory flush. It keeps a just-renamed `meta.json` on disk
+/// before the payload moves; it is not available on every platform, and a
+/// failure only weakens crash durability, not correctness.
+fn trash_sync_dir(dir: &Path) {
+    #[cfg(unix)]
+    {
+        if let Ok(f) = std::fs::File::open(dir) {
+            let _ = f.sync_all();
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = dir;
+    }
+}
+
+/// Write `meta.json` atomically: a temp file created exclusively (never
+/// through an existing link), flushed, then renamed into place. The caller
+/// writes it before moving the payload, so a torn or missing metadata file
+/// means no payload was moved yet.
+fn trash_write_meta(dir: &Path, bytes: &[u8]) -> Result<(), String> {
+    use std::io::Write;
+    let tmp = dir.join(TRASH_META_TMP);
+    {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+            .map_err(|e| e.to_string())?;
+        file.write_all(bytes).map_err(|e| e.to_string())?;
+        file.sync_all().map_err(|e| e.to_string())?;
+    }
+    std::fs::rename(&tmp, dir.join(TRASH_META)).map_err(|e| e.to_string())?;
+    trash_sync_dir(dir);
+    Ok(())
+}
+
+/// Atomically move `src` to `dst`, failing when `dst` already exists.
+///
+/// `fs::rename` *replaces* an existing destination on Unix, so a file created
+/// concurrently between an existence check and the rename would be silently
+/// clobbered. This uses the platform primitive that refuses to replace
+/// (`renamex_np(RENAME_EXCL)` on macOS, `renameat2(RENAME_NOREPLACE)` on
+/// Linux, `MoveFileExW` with no replace flag on Windows). Platforms without
+/// such a primitive fail closed with `Unsupported` instead of falling back to
+/// check-then-rename.
+fn rename_noreplace(src: &Path, dst: &Path) -> std::io::Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let from = std::ffi::CString::new(src.as_os_str().as_bytes())
+            .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "path contains NUL"))?;
+        let to = std::ffi::CString::new(dst.as_os_str().as_bytes())
+            .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "path contains NUL"))?;
+        let rc = unsafe { libc::renamex_np(from.as_ptr(), to.as_ptr(), libc::RENAME_EXCL) };
+        if rc == 0 {
+            Ok(())
+        } else {
+            Err(std::io::Error::last_os_error())
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let from = std::ffi::CString::new(src.as_os_str().as_bytes())
+            .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "path contains NUL"))?;
+        let to = std::ffi::CString::new(dst.as_os_str().as_bytes())
+            .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "path contains NUL"))?;
+        let rc = unsafe {
+            libc::syscall(
+                libc::SYS_renameat2,
+                libc::c_long::from(libc::AT_FDCWD),
+                from.as_ptr(),
+                libc::c_long::from(libc::AT_FDCWD),
+                to.as_ptr(),
+                libc::RENAME_NOREPLACE as libc::c_long,
+            )
+        };
+        if rc == 0 {
+            Ok(())
+        } else {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::ENOSYS) {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::Unsupported,
+                    "atomic no-replace rename is unavailable on this kernel",
+                ))
+            } else {
+                Err(err)
+            }
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        const ERROR_FILE_EXISTS: i32 = 80;
+        const ERROR_ALREADY_EXISTS: i32 = 183;
+        let from: Vec<u16> = src
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let to: Vec<u16> = dst
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        // No MOVEFILE_REPLACE_EXISTING: an existing destination makes the
+        // call fail instead of being replaced.
+        let ok = unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), 0) };
+        if ok != 0 {
+            Ok(())
+        } else {
+            let err = std::io::Error::last_os_error();
+            match err.raw_os_error() {
+                Some(ERROR_FILE_EXISTS) | Some(ERROR_ALREADY_EXISTS) => Err(
+                    std::io::Error::new(std::io::ErrorKind::AlreadyExists, "destination exists"),
+                ),
+                _ => Err(err),
+            }
+        }
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+    {
+        let _ = (src, dst);
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "atomic no-replace rename is not supported on this platform",
+        ))
+    }
+}
+
+/// Discard an entry that never received its payload. Only safe while the
+/// payload is still in the workspace, which is exactly the metadata-first
+/// ordering guarantee.
+fn trash_discard_unfinished_entry(dir: &Path) {
+    let _ = std::fs::remove_file(dir.join(TRASH_META));
+    let _ = std::fs::remove_file(dir.join(TRASH_META_TMP));
+    let _ = std::fs::remove_dir(dir);
+}
+
+fn trash_delete_in(workspace_path: &str, item_path: &str) -> Result<Value, String> {
+    let base = trash_workspace_base(workspace_path)?;
+    let source = trash_resolve_source(&base, item_path)?;
+    let md = std::fs::symlink_metadata(&source)
+        .map_err(|e| format!("Cannot inspect {}: {}", item_path, e))?;
+    // A symlink reports `is_symlink`, so it is treated as a file (the link
+    // itself is moved, not its target).
+    let is_directory = md.file_type().is_dir();
+
+    let entries = trash_root(&base)?;
+
+    let id = uuid::Uuid::new_v4().to_string();
+    let dir = entries.join(&id);
+    // The final directory is created directly (exclusive by uuid): there is
+    // no staging rename whose failure could strand the only copy.
+    std::fs::create_dir(&dir).map_err(|e| format!("Cannot stage Trash entry: {}", e))?;
+    trash_sync_dir(&entries);
+
+    let deleted_at = chrono::Utc::now().to_rfc3339();
+    let meta = json!({
+        "id": id,
+        "originalPath": item_path,
+        "isDirectory": is_directory,
+        "deletedAt": deleted_at,
+    });
+    let meta_written = serde_json::to_vec_pretty(&meta)
+        .map_err(|e| e.to_string())
+        .and_then(|bytes| trash_write_meta(&dir, &bytes));
+    if let Err(e) = meta_written {
+        // Metadata came first; the source is untouched.
+        trash_discard_unfinished_entry(&dir);
+        return Err(format!("Failed to record Trash entry: {}", e));
+    }
+
+    // Metadata is on disk *before* the payload moves. Any crash from here on
+    // leaves either the original in place or a complete, listable entry.
+    let payload = dir.join(TRASH_PAYLOAD);
+    if let Err(e) = std::fs::rename(&source, &payload) {
+        trash_discard_unfinished_entry(&dir);
+        // Nothing moved: the item is untouched where the user left it.
+        return Err(format!("Failed to move to Trash: {}", e));
+    }
+    trash_sync_dir(&dir);
+    trash_sync_dir(&entries);
+
+    Ok(json!({
+        "success": true,
+        "id": id,
+        "originalPath": item_path,
+        "isDirectory": is_directory,
+        "deletedAt": deleted_at,
+    }))
+}
+
+fn trash_list_in(workspace_path: &str) -> Result<Vec<Value>, String> {
+    // Listing is called during workspace bootstrap: a temporarily unreadable
+    // or redirected root must render an empty bin, not break startup.
+    let base = match trash_workspace_base(workspace_path) {
+        Ok(b) => b,
+        Err(_) => return Ok(vec![]),
+    };
+    let entries = match trash_existing_root(&base) {
+        Ok(Some(p)) => p,
+        // An untouched workspace simply has no trash yet; an unsafe root is
+        // never walked (and never listed).
+        Ok(None) | Err(_) => return Ok(vec![]),
+    };
+    let read_dir = match std::fs::read_dir(&entries) {
+        Ok(d) => d,
+        Err(_) => return Ok(vec![]),
+    };
+
+    let mut items = Vec::new();
+    for entry in read_dir.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        // `.staging-*` leftovers from older builds are never live entries.
+        if name.starts_with('.') {
+            continue;
+        }
+        // The directory name is the canonical id: it is what restore/purge
+        // are addressed by, so anything that would not validate is not a row.
+        if trash_validate_id(&name).is_err() {
+            continue;
+        }
+        let md = match std::fs::symlink_metadata(entry.path()) {
+            Ok(m) => m,
+            Err(_) => continue,
+        };
+        if trash_is_link_like(&md) || !md.file_type().is_dir() {
+            continue;
+        }
+        let meta = match trash_read_meta(&entry.path()) {
+            Ok(m) => m,
+            Err(_) => continue,
+        };
+        let original_path = match meta.get("originalPath").and_then(Value::as_str) {
+            Some(p) => p.to_string(),
+            None => continue,
+        };
+        // Tampered metadata must not surface a row that could never be
+        // restored (or that points into the trash itself).
+        if trash_lexically_safe(&original_path).is_err()
+            || trash_path_is_reserved(&original_path)
+        {
+            continue;
+        }
+        let payload = entry.path().join(TRASH_PAYLOAD);
+        // Metadata is written before the payload moves: an entry missing its
+        // payload is an interrupted delete, not a restorable row.
+        if !trash_entry_exists(&payload) {
+            continue;
+        }
+        let is_directory = meta
+            .get("isDirectory")
+            .and_then(Value::as_bool)
+            .unwrap_or_else(|| {
+                std::fs::symlink_metadata(&payload)
+                    .map(|m| m.file_type().is_dir())
+                    .unwrap_or(false)
+            });
+        let display_name = Path::new(&original_path)
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_default();
+        items.push(json!({
+            "id": name,
+            "originalPath": original_path,
+            "name": display_name,
+            "isDirectory": is_directory,
+            "deletedAt": meta.get("deletedAt").cloned().unwrap_or(Value::Null),
+        }));
+    }
+    items.sort_by(|a, b| {
+        b["deletedAt"]
+            .as_str()
+            .unwrap_or("")
+            .cmp(a["deletedAt"].as_str().unwrap_or(""))
+    });
+    Ok(items)
+}
+
+fn trash_restore_in(workspace_path: &str, id: &str) -> Result<Value, String> {
+    let base = trash_workspace_base(workspace_path)?;
+    let entries = match trash_existing_root(&base)? {
+        Some(p) => p,
+        None => return Err("Trash item not found".to_string()),
+    };
+    let dir = trash_entry_dir(&entries, id)?;
+    let meta = trash_read_meta(&dir)?;
+    let original_path = meta
+        .get("originalPath")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "Trash entry has no original path".to_string())?
+        .to_string();
+    let is_directory = meta
+        .get("isDirectory")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+
+    let payload = dir.join(TRASH_PAYLOAD);
+    if !trash_entry_exists(&payload) {
+        return Err("This Trash item is no longer available".to_string());
+    }
+    let target = trash_resolve_restore_target(&base, &original_path)?;
+
+    // Re-validate the entry immediately before touching it: a directory that
+    // was swapped for a symlink after the first check must not become a
+    // handle onto someone else's tree.
+    let dir = trash_entry_dir(&entries, id)?;
+    let payload = dir.join(TRASH_PAYLOAD);
+
+    // Atomic no-overwrite: the platform primitive itself refuses to replace a
+    // destination that appeared after the checks above, so a concurrent
+    // create at the original path is never clobbered.
+    match rename_noreplace(&payload, &target) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            return Err(format!(
+                "Cannot restore {}: an item already exists at that path",
+                original_path
+            ))
+        }
+        Err(e) => return Err(format!("Failed to restore {}: {}", original_path, e)),
+    }
+
+    // The payload is back in the workspace; drop the now-empty entry. A failure
+    // here only leaves an entry that `list` ignores (payload gone).
+    let _ = std::fs::remove_file(dir.join(TRASH_META_TMP));
+    let _ = std::fs::remove_file(dir.join(TRASH_META));
+    let _ = std::fs::remove_dir(&dir);
+
+    Ok(json!({
+        "success": true,
+        "id": id,
+        "originalPath": original_path,
+        "isDirectory": is_directory,
+    }))
+}
+
+fn trash_purge_in(workspace_path: &str, id: &str) -> Result<bool, String> {
+    let base = trash_workspace_base(workspace_path)?;
+    let entries = match trash_existing_root(&base)? {
+        Some(p) => p,
+        None => return Ok(false),
+    };
+    trash_validate_id(id)?;
+    let dir = entries.join(id);
+    let md = match std::fs::symlink_metadata(&dir) {
+        Ok(m) => m,
+        Err(_) => return Ok(false),
+    };
+    if trash_is_link_like(&md) || !md.file_type().is_dir() {
+        return Err("Invalid Trash item".to_string());
+    }
+
+    // Remove a linked payload itself (symlink or Windows junction), never
+    // what it points at.
+    let payload = dir.join(TRASH_PAYLOAD);
+    if let Ok(pm) = std::fs::symlink_metadata(&payload) {
+        if trash_is_link_like(&pm) {
+            if pm.file_type().is_dir() {
+                let _ = std::fs::remove_dir(&payload);
+            } else {
+                let _ = std::fs::remove_file(&payload);
+            }
+        }
+    }
+    // Re-inspect the entry right before the recursive delete so a directory
+    // swapped for a link cannot turn purge into a walk of another tree.
+    let dir = trash_entry_dir(&entries, id)?;
+    std::fs::remove_dir_all(&dir).map_err(|e| format!("Failed to purge Trash item: {}", e))?;
+    Ok(true)
+}
+
 #[tauri::command]
 pub fn files_trash_delete(workspace_path: String, item_path: String, _is_directory: bool) -> Result<Value, String> {
-    let safe = sanitize_path(&workspace_path, &item_path)?;
-    trash::delete(safe).map_err(|e| format!("Failed to move to trash: {}", e))?;
-    Ok(json!({ "success": true }))
+    trash_delete_in(&workspace_path, &item_path)
 }
 
 #[tauri::command]
-pub fn files_trash_list(_workspace_path: String) -> Result<Vec<Value>, String> {
-    Ok(vec![])
+pub fn files_trash_list(workspace_path: String) -> Result<Vec<Value>, String> {
+    trash_list_in(&workspace_path)
 }
 
 #[tauri::command]
-pub fn files_trash_restore(_workspace_path: String, _id: String) -> Result<Value, String> {
-    Ok(json!({ "success": true }))
+pub fn files_trash_restore(workspace_path: String, id: String) -> Result<Value, String> {
+    trash_restore_in(&workspace_path, &id)
 }
 
 #[tauri::command]
-pub fn files_trash_purge(_workspace_path: String, _id: String) -> Result<bool, String> {
-    Ok(true)
+pub fn files_trash_purge(workspace_path: String, id: String) -> Result<bool, String> {
+    trash_purge_in(&workspace_path, &id)
 }
 
 // --- Git ---
@@ -4970,5 +5736,555 @@ mod tests {
         let out = take_utf8(&mut carry, &input);
         assert_eq!(out, "ab");
         assert_eq!(carry.len(), 1);
+    }
+
+    // ---- Workspace Trash ------------------------------------------------
+
+    struct TrashWorkspace(PathBuf);
+
+    impl TrashWorkspace {
+        fn new(tag: &str) -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "canonic-trash-{}-{}-{}",
+                tag,
+                std::process::id(),
+                uuid::Uuid::new_v4()
+            ));
+            std::fs::create_dir_all(&path).unwrap();
+            Self(path.canonicalize().unwrap())
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+
+        fn root(&self) -> String {
+            self.0.to_string_lossy().to_string()
+        }
+
+        fn entries(&self) -> PathBuf {
+            self.0.join(".canonic/trash/entries")
+        }
+
+        fn write(&self, rel: &str, body: &str) -> PathBuf {
+            let p = self.0.join(rel);
+            if let Some(parent) = p.parent() {
+                std::fs::create_dir_all(parent).unwrap();
+            }
+            std::fs::write(&p, body).unwrap();
+            p
+        }
+    }
+
+    impl Drop for TrashWorkspace {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn trash_delete_moves_file_under_hidden_workspace_dir() {
+        let ws = TrashWorkspace::new("delete");
+        ws.write("doc.md", "# Doc\nbody\n");
+
+        let res = trash_delete_in(&ws.root(), "doc.md").unwrap();
+        assert_eq!(res["success"], true);
+        assert_eq!(res["originalPath"], "doc.md");
+        assert!(!ws.path().join("doc.md").exists());
+        assert!(ws.entries().is_dir());
+
+        let items = trash_list_in(&ws.root()).unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0]["originalPath"], "doc.md");
+        assert_eq!(items[0]["name"], "doc.md");
+        assert_eq!(items[0]["isDirectory"], false);
+        let id = items[0]["id"].as_str().unwrap().to_string();
+        // Payload is the untouched original, moved — not copied.
+        let payload = ws.entries().join(&id).join("payload");
+        assert_eq!(
+            std::fs::read_to_string(payload).unwrap(),
+            "# Doc\nbody\n"
+        );
+    }
+
+    #[test]
+    fn trash_restore_returns_exact_bytes_and_removes_entry() {
+        let ws = TrashWorkspace::new("restore");
+        ws.write("notes/today.md", "# Today\n\nhello\n");
+        let deleted = trash_delete_in(&ws.root(), "notes/today.md").unwrap();
+        let id = deleted["id"].as_str().unwrap().to_string();
+        assert!(!ws.path().join("notes/today.md").exists());
+
+        let restored = trash_restore_in(&ws.root(), &id).unwrap();
+        assert_eq!(restored["originalPath"], "notes/today.md");
+        assert_eq!(
+            std::fs::read_to_string(ws.path().join("notes/today.md")).unwrap(),
+            "# Today\n\nhello\n"
+        );
+        assert!(trash_list_in(&ws.root()).unwrap().is_empty());
+        assert!(!ws.entries().join(&id).exists());
+        // A second restore of the same entry cannot silently recreate it.
+        assert!(trash_restore_in(&ws.root(), &id).is_err());
+    }
+
+    #[test]
+    fn trash_restore_never_overwrites_a_new_file() {
+        let ws = TrashWorkspace::new("collision");
+        ws.write("doc.md", "old\n");
+        let deleted = trash_delete_in(&ws.root(), "doc.md").unwrap();
+        let id = deleted["id"].as_str().unwrap().to_string();
+        ws.write("doc.md", "new\n");
+
+        let err = trash_restore_in(&ws.root(), &id).unwrap_err();
+        assert!(err.contains("already exists"), "unexpected error: {}", err);
+        // Both copies survive: the new file untouched, the old one still trashed.
+        assert_eq!(
+            std::fs::read_to_string(ws.path().join("doc.md")).unwrap(),
+            "new\n"
+        );
+        let items = trash_list_in(&ws.root()).unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(
+            std::fs::read_to_string(ws.entries().join(&id).join("payload")).unwrap(),
+            "old\n"
+        );
+    }
+
+    #[test]
+    fn trash_purge_removes_only_the_requested_entry() {
+        let ws = TrashWorkspace::new("purge");
+        ws.write("a.md", "aaaa\n");
+        ws.write("b.md", "bbbb\n");
+        let a = trash_delete_in(&ws.root(), "a.md").unwrap();
+        let b = trash_delete_in(&ws.root(), "b.md").unwrap();
+        let a_id = a["id"].as_str().unwrap().to_string();
+        let b_id = b["id"].as_str().unwrap().to_string();
+
+        assert!(trash_purge_in(&ws.root(), &a_id).unwrap());
+        let items = trash_list_in(&ws.root()).unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0]["id"], b_id.as_str());
+        assert!(!ws.entries().join(&a_id).exists());
+        assert_eq!(
+            std::fs::read_to_string(ws.entries().join(&b_id).join("payload")).unwrap(),
+            "bbbb\n"
+        );
+        // Purging again reports "nothing to do" rather than touching siblings.
+        assert!(!trash_purge_in(&ws.root(), &a_id).unwrap());
+        assert_eq!(trash_list_in(&ws.root()).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn trash_delete_rejects_traversal_absolute_and_reserved_paths() {
+        let ws = TrashWorkspace::new("unsafe");
+        ws.write("doc.md", "x\n");
+        let root = ws.root();
+        assert!(trash_delete_in(&root, "../outside.md").is_err());
+        assert!(trash_delete_in(&root, "nested/../../outside.md").is_err());
+        assert!(trash_delete_in(&root, "/etc/passwd").is_err());
+        assert!(trash_delete_in(&root, "").is_err());
+        assert!(trash_delete_in(&root, ".").is_err());
+        assert!(trash_delete_in(&root, ".canonic/trash").is_err());
+        assert!(trash_delete_in(&root, ".git/config").is_err());
+        assert!(ws.path().join("doc.md").exists());
+        assert!(trash_list_in(&root).unwrap().is_empty());
+    }
+
+    #[test]
+    fn trash_restore_rejects_tampered_ids_and_paths() {
+        let ws = TrashWorkspace::new("ids");
+        ws.write("doc.md", "x\n");
+        let deleted = trash_delete_in(&ws.root(), "doc.md").unwrap();
+        let id = deleted["id"].as_str().unwrap().to_string();
+        let nested = format!("{}/..", id);
+
+        for bad in ["", "..", "../x", ".", "a/b", nested.as_str()] {
+            assert!(trash_restore_in(&ws.root(), bad).is_err(), "id {:?}", bad);
+            assert!(trash_purge_in(&ws.root(), bad).is_err(), "id {:?}", bad);
+        }
+        assert_eq!(trash_list_in(&ws.root()).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn trash_directory_round_trip_keeps_children() {
+        let ws = TrashWorkspace::new("dir");
+        ws.write("project/one.md", "one\n");
+        ws.write("project/deep/two.md", "two\n");
+
+        let deleted = trash_delete_in(&ws.root(), "project").unwrap();
+        assert_eq!(deleted["isDirectory"], true);
+        assert!(!ws.path().join("project").exists());
+        let id = deleted["id"].as_str().unwrap().to_string();
+        assert!(trash_list_in(&ws.root()).unwrap()[0]["isDirectory"]
+            .as_bool()
+            .unwrap());
+
+        trash_restore_in(&ws.root(), &id).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(ws.path().join("project/one.md")).unwrap(),
+            "one\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(ws.path().join("project/deep/two.md")).unwrap(),
+            "two\n"
+        );
+    }
+
+    #[test]
+    fn trash_restore_recreates_a_missing_parent_directory() {
+        let ws = TrashWorkspace::new("parent");
+        ws.write("later/doc.md", "x\n");
+        let deleted = trash_delete_in(&ws.root(), "later/doc.md").unwrap();
+        let id = deleted["id"].as_str().unwrap().to_string();
+        std::fs::remove_dir(ws.path().join("later")).unwrap();
+
+        trash_restore_in(&ws.root(), &id).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(ws.path().join("later/doc.md")).unwrap(),
+            "x\n"
+        );
+    }
+
+    #[test]
+    fn trash_list_ignores_staging_and_incomplete_entries() {
+        let ws = TrashWorkspace::new("garbage");
+        std::fs::create_dir_all(ws.entries().join(".staging-abc/payload")).unwrap();
+        std::fs::create_dir_all(ws.entries().join("no-meta/payload")).unwrap();
+        // Well-formed metadata but the payload was already restored away.
+        let gone = ws.entries().join("gone-payload");
+        std::fs::create_dir_all(&gone).unwrap();
+        std::fs::write(
+            gone.join("meta.json"),
+            r#"{"id":"gone-payload","originalPath":"x.md","isDirectory":false,"deletedAt":"2026-01-01T00:00:00Z"}"#,
+        )
+        .unwrap();
+        assert!(trash_list_in(&ws.root()).unwrap().is_empty());
+        // A missing workspace renders an empty bin instead of failing startup.
+        assert!(trash_list_in("/definitely/not/a/workspace").unwrap().is_empty());
+    }
+
+    #[test]
+    fn trash_delete_failure_leaves_the_original_in_place() {
+        let ws = TrashWorkspace::new("readonly");
+        ws.write("doc.md", "precious\n");
+        let entries = ws.entries();
+        std::fs::create_dir_all(&entries).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&entries, std::fs::Permissions::from_mode(0o555)).unwrap();
+            // If the process can still write here (e.g. root), the failure cannot
+            // be simulated; skip rather than assert something false.
+            let probe = entries.join("probe");
+            if std::fs::write(&probe, b"x").is_ok() {
+                let _ = std::fs::remove_file(&probe);
+                std::fs::set_permissions(&entries, std::fs::Permissions::from_mode(0o755))
+                    .unwrap();
+                return;
+            }
+            let err = trash_delete_in(&ws.root(), "doc.md").unwrap_err();
+            std::fs::set_permissions(&entries, std::fs::Permissions::from_mode(0o755)).unwrap();
+            assert!(err.contains("Trash"), "unexpected error: {}", err);
+            assert_eq!(
+                std::fs::read_to_string(ws.path().join("doc.md")).unwrap(),
+                "precious\n"
+            );
+            assert!(trash_list_in(&ws.root()).unwrap().is_empty());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn trash_moves_a_symlink_itself_not_its_target() {
+        use std::os::unix::fs::symlink;
+        let ws = TrashWorkspace::new("symlink");
+        let outside = TrashWorkspace::new("symlink-target");
+        outside.write("secret.md", "outside\n");
+        symlink(outside.path().join("secret.md"), ws.path().join("link.md")).unwrap();
+
+        let deleted = trash_delete_in(&ws.root(), "link.md").unwrap();
+        assert_eq!(deleted["isDirectory"], false);
+        // The target outside the workspace is untouched.
+        assert_eq!(
+            std::fs::read_to_string(outside.path().join("secret.md")).unwrap(),
+            "outside\n"
+        );
+        let id = deleted["id"].as_str().unwrap().to_string();
+        let payload_md = std::fs::symlink_metadata(ws.entries().join(&id).join("payload")).unwrap();
+        assert!(payload_md.file_type().is_symlink());
+
+        trash_restore_in(&ws.root(), &id).unwrap();
+        let restored = std::fs::symlink_metadata(ws.path().join("link.md")).unwrap();
+        assert!(restored.file_type().is_symlink());
+        assert_eq!(
+            std::fs::read_to_string(ws.path().join("link.md")).unwrap(),
+            "outside\n"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn trash_delete_cannot_escape_through_a_symlinked_parent() {
+        use std::os::unix::fs::symlink;
+        let ws = TrashWorkspace::new("symlink-parent");
+        let outside = TrashWorkspace::new("symlink-parent-target");
+        outside.write("doc.md", "outside\n");
+        symlink(outside.path(), ws.path().join("escape")).unwrap();
+
+        assert!(trash_delete_in(&ws.root(), "escape/doc.md").is_err());
+        assert_eq!(
+            std::fs::read_to_string(outside.path().join("doc.md")).unwrap(),
+            "outside\n"
+        );
+        assert!(trash_list_in(&ws.root()).unwrap().is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn trash_purge_removes_a_symlinked_payload_without_following_it() {
+        use std::os::unix::fs::symlink;
+        let ws = TrashWorkspace::new("symlink-purge");
+        let outside = TrashWorkspace::new("symlink-purge-target");
+        outside.write("keep.md", "keep\n");
+        symlink(outside.path(), ws.path().join("folder-link")).unwrap();
+
+        let deleted = trash_delete_in(&ws.root(), "folder-link").unwrap();
+        let id = deleted["id"].as_str().unwrap().to_string();
+        assert!(trash_purge_in(&ws.root(), &id).unwrap());
+        assert_eq!(
+            std::fs::read_to_string(outside.path().join("keep.md")).unwrap(),
+            "keep\n"
+        );
+        assert!(trash_list_in(&ws.root()).unwrap().is_empty());
+    }
+
+    // ---- Trash durability / redirection guards --------------------------
+
+    #[cfg(unix)]
+    #[test]
+    fn trash_rejects_every_symlinked_component_of_its_root() {
+        use std::os::unix::fs::symlink;
+        for (tag, rel) in [
+            ("canonic", ".canonic"),
+            ("trash", ".canonic/trash"),
+            ("entries", ".canonic/trash/entries"),
+        ] {
+            let ws = TrashWorkspace::new(&format!("root-link-{}", tag));
+            let outside = TrashWorkspace::new(&format!("root-link-{}-outside", tag));
+            ws.write("doc.md", "doc\n");
+            let link = ws.path().join(rel);
+            std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+            symlink(outside.path(), &link).unwrap();
+
+            let err = trash_delete_in(&ws.root(), "doc.md").unwrap_err();
+            assert!(
+                err.contains("real directory"),
+                "{}: unexpected error: {}",
+                tag,
+                err
+            );
+            // The item stays where the user left it and the link target is
+            // never populated.
+            assert_eq!(
+                std::fs::read_to_string(ws.path().join("doc.md")).unwrap(),
+                "doc\n",
+                "{}",
+                tag
+            );
+            assert!(trash_list_in(&ws.root()).unwrap().is_empty(), "{}", tag);
+            assert_eq!(
+                std::fs::read_dir(outside.path()).unwrap().count(),
+                0,
+                "{}",
+                tag
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn trash_rejects_a_symlinked_entry_directory() {
+        use std::os::unix::fs::symlink;
+        let ws = TrashWorkspace::new("entry-link");
+        let outside = TrashWorkspace::new("entry-link-outside");
+        outside.write("payload", "outside\n");
+        outside.write(
+            "meta.json",
+            r#"{"id":"abc","originalPath":"stolen.md","isDirectory":false}"#,
+        );
+        std::fs::create_dir_all(ws.entries()).unwrap();
+        symlink(outside.path(), ws.entries().join("abc")).unwrap();
+
+        assert!(trash_restore_in(&ws.root(), "abc").is_err());
+        assert!(trash_purge_in(&ws.root(), "abc").is_err());
+        assert!(trash_list_in(&ws.root()).unwrap().is_empty());
+        assert!(!ws.path().join("stolen.md").exists());
+        assert_eq!(
+            std::fs::read_to_string(outside.path().join("payload")).unwrap(),
+            "outside\n"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn trash_never_reads_metadata_through_a_symlink() {
+        use std::os::unix::fs::symlink;
+        let ws = TrashWorkspace::new("meta-link");
+        let outside = TrashWorkspace::new("meta-link-outside");
+        outside.write(
+            "meta.json",
+            r#"{"id":"entry-1","originalPath":"stolen.md","isDirectory":false}"#,
+        );
+        let entry = ws.entries().join("entry-1");
+        std::fs::create_dir_all(&entry).unwrap();
+        std::fs::write(entry.join("payload"), "mine\n").unwrap();
+        symlink(outside.path().join("meta.json"), entry.join("meta.json")).unwrap();
+
+        // The entry cannot be described, so it is neither listed nor restored.
+        assert!(trash_list_in(&ws.root()).unwrap().is_empty());
+        let err = trash_restore_in(&ws.root(), "entry-1").unwrap_err();
+        assert!(
+            err.contains("Unreadable Trash entry"),
+            "unexpected error: {}",
+            err
+        );
+        assert!(!ws.path().join("stolen.md").exists());
+        assert_eq!(
+            std::fs::read_to_string(entry.join("payload")).unwrap(),
+            "mine\n"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn trash_restore_refuses_to_traverse_a_symlinked_parent() {
+        use std::os::unix::fs::symlink;
+        let ws = TrashWorkspace::new("restore-link");
+        let outside = TrashWorkspace::new("restore-link-outside");
+        ws.write("later/doc.md", "x\n");
+        let deleted = trash_delete_in(&ws.root(), "later/doc.md").unwrap();
+        let id = deleted["id"].as_str().unwrap().to_string();
+        std::fs::remove_dir(ws.path().join("later")).unwrap();
+        symlink(outside.path(), ws.path().join("later")).unwrap();
+
+        let err = trash_restore_in(&ws.root(), &id).unwrap_err();
+        assert!(
+            err.contains("escapes the workspace"),
+            "unexpected error: {}",
+            err
+        );
+        // Nothing was created on the far side of the link, and the entry is
+        // still restorable once the link is gone.
+        assert!(!outside.path().join("doc.md").exists());
+        assert_eq!(trash_list_in(&ws.root()).unwrap().len(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn trash_restore_follows_a_symlinked_parent_that_stays_inside() {
+        use std::os::unix::fs::symlink;
+        let ws = TrashWorkspace::new("restore-inner-link");
+        ws.write("real/doc.md", "inner\n");
+        symlink(ws.path().join("real"), ws.path().join("alias")).unwrap();
+
+        let deleted = trash_delete_in(&ws.root(), "alias/doc.md").unwrap();
+        let id = deleted["id"].as_str().unwrap().to_string();
+        trash_restore_in(&ws.root(), &id).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(ws.path().join("real/doc.md")).unwrap(),
+            "inner\n"
+        );
+    }
+
+    #[test]
+    fn trash_list_ignores_an_entry_without_its_payload() {
+        let ws = TrashWorkspace::new("incomplete");
+        ws.write("live.md", "live\n");
+        let entry = ws.entries().join("half-done");
+        std::fs::create_dir_all(&entry).unwrap();
+        std::fs::write(
+            entry.join("meta.json"),
+            r#"{"id":"half-done","originalPath":"live.md","isDirectory":false,"deletedAt":"2026-01-01T00:00:00Z"}"#,
+        )
+        .unwrap();
+
+        // Metadata-before-payload: this is a delete interrupted before the
+        // move, so the source is intact and no row is shown.
+        assert!(trash_list_in(&ws.root()).unwrap().is_empty());
+        let err = trash_restore_in(&ws.root(), "half-done").unwrap_err();
+        assert!(
+            err.contains("no longer available"),
+            "unexpected error: {}",
+            err
+        );
+        assert_eq!(
+            std::fs::read_to_string(ws.path().join("live.md")).unwrap(),
+            "live\n"
+        );
+    }
+
+    #[test]
+    fn trash_delete_leaves_one_complete_entry_and_no_staging() {
+        let ws = TrashWorkspace::new("complete");
+        ws.write("doc.md", "body\n");
+        let deleted = trash_delete_in(&ws.root(), "doc.md").unwrap();
+        let id = deleted["id"].as_str().unwrap().to_string();
+
+        let names: Vec<String> = std::fs::read_dir(ws.entries())
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .collect();
+        assert_eq!(names, vec![id.clone()]);
+        let entry = ws.entries().join(&id);
+        assert!(entry.join("meta.json").is_file());
+        assert!(!entry.join("meta.json.tmp").exists());
+        assert!(entry.join("payload").is_file());
+        let meta: Value =
+            serde_json::from_slice(&std::fs::read(entry.join("meta.json")).unwrap()).unwrap();
+        assert_eq!(meta["id"].as_str().unwrap(), id);
+    }
+
+    #[test]
+    fn rename_noreplace_never_clobbers_an_existing_destination() {
+        let ws = TrashWorkspace::new("rename");
+        let src = ws.write("src.txt", "src\n");
+        let dst = ws.write("dst.txt", "dst\n");
+
+        let err = rename_noreplace(&src, &dst).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read_to_string(&src).unwrap(), "src\n");
+        assert_eq!(std::fs::read_to_string(&dst).unwrap(), "dst\n");
+
+        let fresh = ws.path().join("fresh.txt");
+        rename_noreplace(&src, &fresh).unwrap();
+        assert!(!src.exists());
+        assert_eq!(std::fs::read_to_string(&fresh).unwrap(), "src\n");
+    }
+
+    #[test]
+    fn trash_reserved_paths_are_case_insensitive() {
+        assert!(trash_path_is_reserved(".CANONIC"));
+        assert!(trash_path_is_reserved(".canonic/trash"));
+        assert!(trash_path_is_reserved(".Git/config"));
+        assert!(!trash_path_is_reserved("docs/.canonic"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn trash_delete_refuses_a_symlink_alias_into_reserved_dirs() {
+        use std::os::unix::fs::symlink;
+        let ws = TrashWorkspace::new("reserved-alias");
+        ws.write(".canonic/state.json", "{}\n");
+        symlink(ws.path().join(".canonic"), ws.path().join("state")).unwrap();
+
+        let err = trash_delete_in(&ws.root(), "state/state.json").unwrap_err();
+        assert!(
+            err.contains("cannot be moved to Trash"),
+            "unexpected error: {}",
+            err
+        );
+        assert!(ws.path().join(".canonic/state.json").exists());
+        assert!(trash_list_in(&ws.root()).unwrap().is_empty());
     }
 }

@@ -89,10 +89,39 @@ window.canonic = {
     onDocExternalUpdate: (cb) => addListener('doc:external-update', cb),
     offDocExternalUpdate: () => removeListener('doc:external-update'),
     trash: {
-      delete: (workspacePath, itemPath, isDirectory) => invoke('files_trash_delete', { workspacePath, itemPath, isDirectory }),
-      list: (workspacePath) => invoke('files_trash_list', { workspacePath }),
-      restore: (workspacePath, id) => invoke('files_trash_restore', { workspacePath, id }),
-      purge: (workspacePath, id) => invoke('files_trash_purge', { workspacePath, id }),
+      // Workspace Trash contract (src-tauri/src/commands.rs):
+      //   files_trash_delete(workspace_path, item_path, is_directory)
+      //     -> { success, id, originalPath, isDirectory, deletedAt }
+      //   files_trash_list(workspace_path)
+      //     -> [{ id, originalPath, name, isDirectory, deletedAt }]
+      //   files_trash_restore(workspace_path, id)
+      //     -> { success, id, originalPath, isDirectory }
+      //   files_trash_purge(workspace_path, id) -> bool
+      // Normalise list rows here so the sidebar never renders a half-shaped
+      // entry (older entries may lack `name`; booleans arrive as JSON values).
+      delete: (workspacePath, itemPath, isDirectory) =>
+        invoke('files_trash_delete', {
+          workspacePath,
+          itemPath,
+          isDirectory: !!isDirectory,
+        }),
+      list: async (workspacePath) => {
+        const items = await invoke('files_trash_list', { workspacePath });
+        return (items || []).map((item) => {
+          const originalPath = item.originalPath || "";
+          return {
+            id: item.id,
+            originalPath,
+            name: item.name || originalPath.split("/").pop() || "",
+            isDirectory: !!item.isDirectory,
+            deletedAt: item.deletedAt || null,
+          };
+        });
+      },
+      restore: (workspacePath, id) =>
+        invoke('files_trash_restore', { workspacePath, id }),
+      purge: (workspacePath, id) =>
+        invoke('files_trash_purge', { workspacePath, id }),
     },
   },
 

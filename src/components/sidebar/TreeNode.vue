@@ -459,11 +459,9 @@ async function confirmRename() {
 
 async function confirmDelete() {
     showActions.value = false;
-    if (props.item.type === "file") {
-        await store.deleteFile(props.item.path);
-    } else {
-        await store.deleteDirectory(props.item.path);
-    }
+    await store.confirmDelete(props.item.path, {
+        isDirectory: props.item.type === "directory",
+    });
 }
 
 async function doMove(targetDir) {

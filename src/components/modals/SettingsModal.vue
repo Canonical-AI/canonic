@@ -2505,7 +2505,15 @@ async function copyUninstall() {
     await navigator.clipboard.writeText("rm -rf ~/.config/canonic");
 }
 async function confirmReset() {
-    if (!confirm("Delete all settings? This is irreversible.")) return;
+    // Same ConfirmModal path as document deletes: window.confirm is replaced by
+    // tauri-plugin-dialog with an async call, so its Promise is always truthy.
+    const ok = await store.confirm({
+        title: "Delete all settings?",
+        message: "This is irreversible.",
+        confirmText: "Delete all settings",
+        danger: true,
+    });
+    if (!ok) return;
     dangerBusy.value = true;
     const result = await window.canonic.cleanup.resetConfig();
     if (result.success) router.push("/");

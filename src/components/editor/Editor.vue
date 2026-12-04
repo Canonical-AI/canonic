@@ -280,6 +280,7 @@ import MilkdownEditor from "./MilkdownEditor.vue";
 import InDocFindBar from "./InDocFindBar.vue";
 import { matchesHotkey } from "../../utils/hotkey.js";
 import { storage } from "../../utils/storage.js";
+import { isTrailingBlankOnly } from "../../utils/editor-content.js";
 import ForkDocModal from "../modals/ForkDocModal.vue";
 import SaveVersionModal from "../modals/SaveVersionModal.vue";
 
@@ -345,11 +346,12 @@ async function doMove(dirPath) {
     await store.moveFile(store.currentFile, dirPath);
 }
 
-function confirmDelete() {
+async function confirmDelete() {
     closeActionMenu();
-    const name = store.currentFile.split("/").pop() || store.currentFile;
-    if (!window.confirm(`Delete "${name}"? This moves it to the trash.`)) return;
-    store.deleteFile(store.currentFile);
+    // ConfirmModal (store.confirm) — window.confirm is replaced at runtime by
+    // tauri-plugin-dialog with an async native call, so its Promise is truthy
+    // and the delete would run before the user answered.
+    await store.confirmDelete(store.currentFile);
 }
 
 function closeActionMenu() {
@@ -515,10 +517,17 @@ watch(
 );
 
 function onContentUpdate(markdown) {
-    if (markdown !== store.currentContent) {
+    if (markdown === store.currentContent) return;
+    // Loading a document always adds Milkdown's synthetic trailing paragraph,
+    // which serializes as an extra blank line.  Adopt that normalization into
+    // currentContent rather than calling it an unsaved edit; otherwise every
+    // new document opens with Save enabled and an "Unsaved" badge.
+    if (!store.isDirty && isTrailingBlankOnly(store.currentContent, markdown)) {
         store.currentContent = markdown;
-        store.isDirty = true;
+        return;
     }
+    store.currentContent = markdown;
+    store.isDirty = true;
 }
 
 function flushActiveEditor() {

@@ -54,3 +54,9 @@ chrono = { version = "0.4", features = ["serde"] }
 # other platforms.
 [target.'cfg(target_os = "macos")'.dependencies]
 tauri-plugin-decorum = "1.1.1"
+
+# Unix-only: O_NOFOLLOW and the atomic no-replace rename primitives used by the
+# workspace trash (renamex_np on macOS, renameat2 on Linux). Both crates are
+# already in the dependency graph; this only makes the APIs direct.
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

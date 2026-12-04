@@ -178,6 +178,25 @@ describe("external change sync (primary editor)", () => {
     expect(store.editorRevision).toBe(rev + 1);
   });
 
+  it("does not remount when a clean buffer differs from disk only by the trailing blank", async () => {
+    // `files_new` writes "# Lifecycle\n" and Milkdown serializes it back as
+    // "# Lifecycle\n\n" (its synthetic trailing paragraph). The watcher's
+    // follow-up index update must not read that as an external edit, or the
+    // editor remounts a moment after a new document opens and drops keystrokes.
+    mockFiles["Lifecycle.md"] = "# Lifecycle\n";
+    await store.openFile("Lifecycle.md");
+    store.currentContent = "# Lifecycle\n\n";
+    const rev = store.editorRevision;
+
+    await indexCb({});
+    await flush(300);
+
+    expect(store.currentContent).toBe("# Lifecycle\n\n");
+    expect(store.isDirty).toBe(false);
+    expect(store.editorRevision).toBe(rev);
+    expect(store.externalChangeNotice).toBe(null);
+  });
+
   it("reloads a clean doc on git:branch-updated (checkout/merge)", async () => {
     mockFiles["a.md"] = "main content";
     await store.openFile("a.md");

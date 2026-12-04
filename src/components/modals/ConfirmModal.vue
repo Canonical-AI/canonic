@@ -14,10 +14,16 @@
             </p>
 
             <div class="modal-actions">
-                <button class="btn-ghost" @click="cancel" ref="cancelBtnRef">
+                <button
+                    v-if="!store.confirmDialog.alertOnly"
+                    class="btn-ghost"
+                    @click="cancel"
+                    ref="cancelBtnRef"
+                >
                     {{ store.confirmDialog.cancelText || "Cancel" }}
                 </button>
                 <button
+                    ref="confirmBtnRef"
                     :class="[
                         'btn-primary',
                         store.confirmDialog.danger && 'btn-danger',
@@ -38,6 +44,7 @@ import { useAppStore } from "../../store";
 const store = useAppStore();
 const titleId = `confirm-modal-title-${Math.random().toString(36).slice(2, 8)}`;
 const cancelBtnRef = ref(null);
+const confirmBtnRef = ref(null);
 
 function confirm() {
     store.resolveConfirm(true);
@@ -62,7 +69,8 @@ watch(
     async (val) => {
         if (val) {
             await nextTick();
-            cancelBtnRef.value?.focus();
+            // Alerts have no Cancel button; focus the single dismiss action.
+            (cancelBtnRef.value || confirmBtnRef.value)?.focus();
         }
     },
 );

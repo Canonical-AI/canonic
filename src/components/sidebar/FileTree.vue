@@ -323,10 +323,10 @@ function onTreeKeydown(e) {
         return;
     }
 
-    // Ctrl+D — trash focused item
+    // Ctrl+D — trash focused item (confirmed via ConfirmModal)
     if ((e.ctrlKey || e.metaKey) && e.key === "d") {
         e.preventDefault();
-        store.trashFocused();
+        store.confirmTrashFocused();
         return;
     }
 

@@ -3,6 +3,7 @@ import { ref, reactive, computed, watch } from "vue";
 import demoConfig from "../demo/config.json";
 import { storage } from "../utils/storage.js";
 import { normalizeAiMarkdown, readAiMarkdown, replaceAiMarkdown } from "../utils/ai-markdown.js";
+import { isTrailingBlankOnly } from "../utils/editor-content.js";
 
 export const useAppStore = defineStore("app", () => {
   // ==========================================
@@ -240,47 +241,67 @@ export const useAppStore = defineStore("app", () => {
     const idx = treeFocusIndex.value;
     if (idx < 0 || idx >= list.length) return;
     const item = list[idx];
+    const isDirectory = item.type === "directory";
+    // Route through deleteFile/deleteDirectory so Ctrl+D shares the toolbar's
+    // IPC path, metadata and failure semantics. Errors propagate so the caller
+    // can show feedback instead of swallowing them.
+    const trashed = isDirectory
+      ? await deleteDirectory(item.path)
+      : await deleteFile(item.path);
+    treeUndoStack.value.push({
+      id: trashed?.id,
+      path: item.path,
+      isDirectory,
+    });
+    // Clamp focus index
+    if (treeFocusIndex.value >= flatVisibleTree.value.length) {
+      treeFocusIndex.value = Math.max(0, flatVisibleTree.value.length - 1);
+    }
+  }
+
+  async function confirmTrashFocused() {
+    const item = flatVisibleTree.value[treeFocusIndex.value];
+    if (!item) return false;
+    const isDirectory = item.type === "directory";
+    if (!(await confirmTrash(item.path, isDirectory))) return false;
     try {
-      if (item.type === "file") {
-        // Capture info before deleting
-        const trashEntry = { path: item.path, isDirectory: false };
-        await api.files.trash.delete(workspacePath.value, item.path, false);
-        treeUndoStack.value.push(trashEntry);
-        if (currentFile.value === item.path) {
-          currentFile.value = null;
-        }
-        await refreshFiles();
-      } else {
-        const trashEntry = { path: item.path, isDirectory: true };
-        await api.files.trash.delete(workspacePath.value, item.path, true);
-        treeUndoStack.value.push(trashEntry);
-        if (currentFile.value?.startsWith(item.path)) {
-          currentFile.value = null;
-        }
-        await refreshFiles();
-      }
-      // Clamp focus index
-      if (treeFocusIndex.value >= flatVisibleTree.value.length) {
-        treeFocusIndex.value = Math.max(0, flatVisibleTree.value.length - 1);
-      }
+      await trashFocused();
+      return true;
     } catch (err) {
-      if (import.meta.env.DEV) console.error("[Store] trashFocused failed:", err);
+      console.error("[Store] trashFocused failed:", err);
+      await showError("Delete failed", err?.message || String(err));
+      return false;
     }
   }
 
   async function undoLastTrash() {
     if (treeUndoStack.value.length === 0) return;
-    const entry = treeUndoStack.value.pop();
+    // Peek until the restore succeeds: a bridge failure must leave the item
+    // undoable, while an entry that is no longer in the Trash is dropped.
+    const entry = treeUndoStack.value[treeUndoStack.value.length - 1];
+    let match;
     try {
-      // Find the trash item by original path and restore it
       await loadTrash();
-      const match = trashItems.value.find(t => t.originalPath === entry.path);
-      if (match) {
-        await api.files.trash.restore(workspacePath.value, match.id);
-        await refreshFiles();
-      }
+      match =
+        (entry.id && trashItems.value.find((t) => t.id === entry.id)) ||
+        trashItems.value.find((t) => t.originalPath === entry.path);
     } catch (err) {
-      if (import.meta.env.DEV) console.error("[Store] undoLastTrash failed:", err);
+      console.error("[Store] undoLastTrash list failed:", err);
+      await showError("Restore failed", err?.message || String(err));
+      return;
+    }
+    if (!match) {
+      treeUndoStack.value.pop();
+      return;
+    }
+    try {
+      await api.files.trash.restore(workspacePath.value, match.id);
+      treeUndoStack.value.pop();
+      await refreshFiles();
+      await loadTrash();
+    } catch (err) {
+      console.error("[Store] undoLastTrash failed:", err);
+      await showError("Restore failed", err?.message || String(err));
     }
   }
 
@@ -779,8 +800,9 @@ export const useAppStore = defineStore("app", () => {
   const appVersion = ref(__APP_VERSION__ || "");
 
   // Global in-app confirm dialog. `confirmDialog` holds the active request
-  // ({ title, message, confirmText, cancelText, danger }) or null. ConfirmModal
-  // is mounted once at the layout root and renders whenever this is non-null.
+  // ({ title, message, confirmText, cancelText, danger, alertOnly }) or null.
+  // ConfirmModal is mounted once at the layout root and renders whenever this
+  // is non-null.
   const confirmDialog = ref(null);
   let confirmResolver = null;
 
@@ -792,6 +814,9 @@ export const useAppStore = defineStore("app", () => {
       confirmText: opts?.confirmText,
       cancelText: opts?.cancelText,
       danger: !!opts?.danger,
+      // An alert has no decision to make: ConfirmModal renders a single
+      // dismiss button instead of Cancel/Confirm.
+      alertOnly: !!opts?.alertOnly,
     };
     return new Promise((resolve) => {
       confirmResolver = resolve;
@@ -803,6 +828,18 @@ export const useAppStore = defineStore("app", () => {
     confirmResolver = null;
     confirmDialog.value = null;
     if (r) r(!!value);
+  }
+
+  // Failure feedback for destructive actions. Uses the in-app ConfirmModal
+  // rather than window.alert: tauri-plugin-dialog replaces window.alert with an
+  // async native call, so it cannot be awaited or asserted from the app.
+  function showError(title, message) {
+    return confirm({
+      title: title || "Something went wrong",
+      message: message || "Unknown error",
+      confirmText: "OK",
+      alertOnly: true,
+    });
   }
 
   const api = window.canonic;
@@ -1063,6 +1100,13 @@ export const useAppStore = defineStore("app", () => {
   let docWriteEpoch = 0; // bumped when the doc is loaded/saved; invalidates in-flight reads
   let externalSyncTimer = null;
 
+  // Milkdown serializes every document with a synthetic trailing paragraph, so
+  // a clean buffer can differ from disk by one blank line while the file on
+  // disk never changed. Treat that as equality: comparing raw strings made a
+  // freshly created document reconcile as an external edit a moment after it
+  // opened, which remounted the editor mid-typing and dropped the keystroke.
+  const sameDocText = (a, b) => a === b || isTrailingBlankOnly(a, b);
+
   function clearExternalNotice(filePath) {
     const notice = externalChangeNotice.value;
     if (notice && (!filePath || notice.file === filePath)) {
@@ -1111,14 +1155,14 @@ export const useAppStore = defineStore("app", () => {
     if (disk == null) return;
     flushEditor?.();
 
-    if (isDirty.value || currentContent.value !== contentAtStart) {
+    if (isDirty.value || !sameDocText(currentContent.value, contentAtStart)) {
       // Unsaved edits win. Only nag when disk actually disagrees with the buffer.
-      if (disk !== currentContent.value) showExternalNotice(file, reason);
+      if (!sameDocText(disk, currentContent.value)) showExternalNotice(file, reason);
       else clearExternalNotice(file);
       return;
     }
 
-    if (disk !== currentContent.value) {
+    if (!sameDocText(disk, currentContent.value)) {
       currentContent.value = disk;
       editorRevision.value += 1; // remount editor with fresh content
     }
@@ -1458,8 +1502,15 @@ export const useAppStore = defineStore("app", () => {
   }
 
   async function deleteFile(filePath) {
-    if (!workspacePath.value) return;
-    await api.files.trash.delete(workspacePath.value, filePath, false);
+    if (!workspacePath.value) return null;
+    // The native command returns the workspace-trash metadata
+    // ({ success, id, originalPath, isDirectory, deletedAt }) so callers can
+    // restore by id without re-reading the trash index.
+    const trashed = await api.files.trash.delete(
+      workspacePath.value,
+      filePath,
+      false,
+    );
     const deletedRefIdx = refPanes.value.indexOf(filePath);
     if (deletedRefIdx !== -1) refPanes.value.splice(deletedRefIdx, 1);
     const deletedTabIdx = openTabs.value.indexOf(filePath);
@@ -1475,6 +1526,7 @@ export const useAppStore = defineStore("app", () => {
     }
     await refreshFiles();
     await loadTrash();
+    return trashed || { success: true, originalPath: filePath, isDirectory: false };
   }
 
   async function createDirectory(dirPath) {
@@ -1484,7 +1536,7 @@ export const useAppStore = defineStore("app", () => {
   }
 
   async function deleteDirectory(dirPath) {
-    if (!workspacePath.value) return;
+    if (!workspacePath.value) return null;
     const prefix = dirPath + "/";
     refPanes.value = refPanes.value.filter((p) => !p.startsWith(prefix));
     openTabs.value = openTabs.value.filter((p) => !p.startsWith(prefix));
@@ -1496,9 +1548,65 @@ export const useAppStore = defineStore("app", () => {
       docVersions.value = [];
       comments.value = [];
     }
-    await api.files.trash.delete(workspacePath.value, dirPath, true);
+    // Same native payload as deleteFile: a folder becomes one Trash entry.
+    const trashed = await api.files.trash.delete(
+      workspacePath.value,
+      dirPath,
+      true,
+    );
     await refreshFiles();
     await loadTrash();
+    return trashed || { success: true, originalPath: dirPath, isDirectory: true };
+  }
+
+  // ── Confirmed deletion (all UI delete entry points funnel through here) ──
+  // Cancel is a true no-op; a bridge failure is surfaced in the in-app dialog
+  // instead of silently leaving the tree stale.
+  function confirmTrash(path, isDirectory) {
+    const name = path.split("/").pop() || path;
+    const kind = isDirectory ? "folder" : "document";
+    return confirm({
+      title: `Delete ${kind}?`,
+      message: `Delete "${name}"? This moves it to the trash.`,
+      confirmText: "Move to Trash",
+      danger: true,
+    });
+  }
+
+  async function confirmDelete(path, { isDirectory = false } = {}) {
+    if (!path) return false;
+    if (!(await confirmTrash(path, isDirectory))) return false;
+    try {
+      if (isDirectory) await deleteDirectory(path);
+      else await deleteFile(path);
+      return true;
+    } catch (err) {
+      console.error("[Store] delete failed:", err);
+      await showError("Delete failed", err?.message || String(err));
+      return false;
+    }
+  }
+
+  async function confirmPurgeTrashItem(id) {
+    const item = trashItems.value.find((t) => t.id === id);
+    const name = item
+      ? (item.name || item.originalPath.split("/").pop())
+      : "this item";
+    const ok = await confirm({
+      title: "Delete permanently?",
+      message: `Permanently delete "${name}"? This cannot be undone.`,
+      confirmText: "Delete permanently",
+      danger: true,
+    });
+    if (!ok) return false;
+    try {
+      await purgeTrashItem(id);
+      return true;
+    } catch (err) {
+      console.error("[Store] permanent delete failed:", err);
+      await showError("Delete failed", err?.message || String(err));
+      return false;
+    }
   }
 
   async function moveFile(filePath, newDirPath) {
@@ -3817,6 +3925,9 @@ export const useAppStore = defineStore("app", () => {
     deleteFile,
     createDirectory,
     deleteDirectory,
+    confirmDelete,
+    confirmTrashFocused,
+    confirmPurgeTrashItem,
     moveFile,
     loadTrash,
     restoreFromTrash,
@@ -3838,6 +3949,7 @@ export const useAppStore = defineStore("app", () => {
     confirmDialog,
     confirm,
     resolveConfirm,
+    showError,
     loadDocVersions,
     saveDocVersion,
     deleteDocVersion,

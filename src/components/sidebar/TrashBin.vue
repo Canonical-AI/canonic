@@ -40,15 +40,20 @@ const open = ref(false)
 const hoveredId = ref(null)
 
 function itemName(item) {
-  return item.originalPath.split('/').pop()
+  return item.name || item.originalPath.split('/').pop()
 }
 
 async function restore(id) {
-  await store.restoreFromTrash(id)
+  try {
+    await store.restoreFromTrash(id)
+  } catch (err) {
+    console.error('Restore failed:', err)
+    await store.showError('Restore failed', err?.message || String(err))
+  }
 }
 
 async function purge(id) {
-  await store.purgeTrashItem(id)
+  await store.confirmPurgeTrashItem(id)
 }
 </script>
 

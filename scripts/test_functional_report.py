@@ -253,11 +253,14 @@ class JourneyTableTests(unittest.TestCase):
         delete = next(j for j in fr.JOURNEYS if j.title == "Delete / trash / restore")
         fixtures = []
         for ref in delete.expected:
-            self.assertEqual(ref.suite, fr.VITEST)
+            if ref.suite == fr.DESKTOP:
+                continue
             fixtures.append({"file": ref.file, "name": ref.name, "status": "passed"})
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             write_vitest(root, "vitest-ubuntu.json", fixtures)
+            module, name = fr.DESKTOP_CRUD.name.split("::")
+            write_junit(root, "desktop-linux.xml", [{"classname": module, "name": name}])
             bundle = fr.discover(root)
         summary = fr.summarize_journey(delete, bundle.results)
         self.assertEqual(summary.counts[fr.PASSED], len(delete.expected))
@@ -302,8 +305,8 @@ class ExactMatchingTests(unittest.TestCase):
             report = render(root)
         create = row_for(report, "Create")
         self.assertEqual(create[2], "Integration")
-        self.assertEqual(create[3:8], ["2", "2", "0", "0", "0"])
-        self.assertEqual(create[-1], "**Pass**")
+        self.assertEqual(create[3:8], ["3", "2", "0", "0", "1"])
+        self.assertEqual(create[-1], "**Partial**")
         update = row_for(report, "Update / save / restart")
         self.assertEqual(update[3:8], ["4", "0", "0", "0", "4"])
         self.assertEqual(update[-1], "**Missing**")
@@ -325,7 +328,7 @@ class ExactMatchingTests(unittest.TestCase):
             )
             report = render(root)
         create = row_for(report, "Create")
-        self.assertEqual(create[3:8], ["2", "0", "0", "0", "2"])
+        self.assertEqual(create[3:8], ["3", "0", "0", "0", "3"])
         self.assertEqual(create[-1], "**Missing**")
         self.assertIn("### Expected tests not found", report)
 
@@ -372,7 +375,7 @@ class ParsingTests(unittest.TestCase):
             )
             report = render(root)
         create = row_for(report, "Create")
-        self.assertEqual(create[4:8], ["1", "1", "0", "0"])
+        self.assertEqual(create[4:8], ["1", "1", "0", "1"])
         self.assertEqual(create[-1], "**Fail**")
         self.assertIn("AssertionError: expected 1 to be 2", report)
         self.assertIn("### Failed tests", report)
@@ -548,7 +551,7 @@ class PlatformTests(unittest.TestCase):
             write_vitest(root, "vitest-windows-latest.json", entries)
             report = render(root)
         create = row_for(report, "Create")
-        self.assertEqual(create[3:8], ["2", "2", "0", "0", "0"])
+        self.assertEqual(create[3:8], ["3", "2", "0", "0", "1"])
         self.assertEqual(create[8], "Ubuntu, Windows")
         suite_row = next(
             line for line in report.splitlines() if line.startswith("| JavaScript (Vitest) |")
@@ -734,7 +737,7 @@ class RealEvidenceTests(unittest.TestCase):
         create = fr.summarize_journey(
             next(j for j in fr.JOURNEYS if j.title == "Create"), bundle.results
         )
-        self.assertEqual(create.verdict, "Pass")
+        self.assertEqual(create.verdict, "Partial")
         formatting = fr.summarize_journey(
             next(j for j in fr.JOURNEYS if j.title == "Formatting"), bundle.results
         )

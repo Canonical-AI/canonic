@@ -2,16 +2,28 @@
 
 **What can we trust?** The running Linux desktop app passed five journeys covering open, save/restart, and recovery from conflicting edits. That is strong evidence for document persistence and conflict handling, **not** for the whole editor.
 
-| Functionality | Strongest evidence in this report | What still needs a desktop test |
-|---|---|---|
-| Open, edit, save, reopen | **Desktop:** exact Markdown survives restart; neighboring file stays unchanged; Save does not create a Git commit. | Restore an earlier Git checkpoint and reopen it. |
-| Handle external edits | **Desktop:** reloading A preserves B’s draft. In a reference pane, both Keep and Reload preserve the chosen version. | Recovery after quitting with an unresolved conflict. |
-| Wiki-links and find | **Mounted editor:** link insertion, navigation, read-only behavior and Markdown round-trip. **Editor view:** find highlights, replace, undo and redo. | Use those controls in the packaged app and verify the saved document. |
-| Formatting, tables, images and comments | **Partial:** image storage, comment anchors and slash-command logic have tests. | Apply formatting, edit a table, paste an image, and confirm comment anchors after editing and reopening. |
-| Setup, navigation and tabs | **Component/store:** setup retry, workspace picker, tree navigation and tab state. | Complete first-run setup and recover from a real permissions error. |
-| Agents, sharing, backup and updates | **Store/native:** agent interactions, sharing rules, network discovery, backup and updater state. | Run a real agent session, share across two devices, restore a backup, and install an update. |
+## 1. Manage my documents (CRUD)
 
-**Next coverage priority:** create a named Git checkpoint, change the document, restore the checkpoint through the UI, then restart and compare the file with the checkpoint. The existing save test proves that saving does *not* commit; it does not prove restore works.
+| User action | Tested in the running desktop app? | What the evidence actually covers |
+|---|---|---|
+| **Create** a new document | **No** | Store tests create and list a file through a mocked backend. A mounted wiki-link test creates and opens a linked document. The desktop tests start with files already on disk; they do not click **New document**. |
+| **Read** an existing document | **Yes** | Open a seeded document from the workspace, see its original text, and verify Save is disabled before editing. Reopen after restart and read the saved text. |
+| **Update** and save | **Yes** | Type a new paragraph, see Unsaved, save, then quit and reopen. Compare exact Markdown bytes, verify the neighboring document is unchanged, and verify Save did not create a Git checkpoint. Rename is tested at the store level, not in this desktop journey. |
+| **Delete** and recover | **No** | A test calls `files.delete` on the **mock** backend. It does not prove that deleting from the UI moves a real file to Trash, that Cancel preserves it, or that Restore brings its contents back. |
+
+## 2. Write and revise
+
+| User action | Strongest evidence | Still unproven in the running app |
+|---|---|---|
+| Type ordinary text and start a paragraph | **Desktop:** first edit becomes dirty; paragraph separation persists across save and restart. | Replace a text selection, paste multiline text, and preserve blank lines through another save. |
+| Find text, replace it, undo and redo | **Editor view:** matches highlight, replacement changes the paragraph, undo/redo updates matches. | Drive the visible controls and shortcuts; save and reopen the result. |
+| Insert and follow wiki-links | **Mounted editor:** insert via picker, round-trip Markdown, navigate; read-only links cannot create a file. | Navigate in the packaged app and reopen the saved document. |
+| Apply formatting, edit tables, paste images, add comments | **Partial:** image storage, comment anchors and slash-command logic have lower-layer tests. | Use the toolbar, edit table cells, paste an image, or attach a comment to a selection and verify the result after reopening. |
+| Keep a draft when another tool edits the file | **Desktop:** reload the correct document without losing another tab’s draft; verify both reference-pane conflict choices against disk. | Quit with an unresolved conflict and recover the draft after restart. |
+
+**Highest-value missing journey:** click **New document**, name it, write and save it, reopen it, send it to Trash, then restore it. Verify the sidebar and actual file contents at each step. This closes the missing Create and Delete evidence in one user workflow.
+
+**Outside the core:** setup, agent sessions, sharing, backup and updates have component, store or Rust coverage. These results do not establish two-device sharing, a real backup restore, or an installed-app update.
 
 **Results snapshot:** PR #103, revision `b4bbec5`. **5 desktop journeys**, **30 native Rust tests**, **359 JavaScript tests in 32 files** passed. The JavaScript suite ran on four platforms; those are repeat runs of the same cases. [Desktop results](https://github.com/Canonical-AI/canonic/actions/runs/47140765510) · [Rust and JavaScript results](https://github.com/Canonical-AI/canonic/actions/runs/47140765712).
 

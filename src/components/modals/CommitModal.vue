@@ -128,17 +128,6 @@ onMounted(async () => {
 async function commit() {
     if (!message.value.trim() || loading.value) return;
 
-    // Auto-save first if dirty
-    if (store.isDirty) {
-        // The editor auto-saves on Cmd+S, but we should save before committing
-        await window.canonic.files.write(
-            store.workspacePath,
-            store.currentFile,
-            store.currentContent,
-        );
-        store.isDirty = false;
-    }
-
     loading.value = true;
     error.value = "";
     const result = await store.commitFile(message.value.trim());

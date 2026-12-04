@@ -1,5 +1,6 @@
 import { Plugin, PluginKey } from 'prosemirror-state'
 import { Decoration, DecorationSet } from 'prosemirror-view'
+import { AI_INSERT_META } from '../aiProvenancePlugin.js'
 
 const COMPLETION_KEY = new PluginKey('inlineCompletion')
 
@@ -62,6 +63,7 @@ function acceptSuggestion(view, text, anchorPos) {
   view.dispatch(
     view.state.tr
       .insertText(text, anchorPos)
+      .setMeta(AI_INSERT_META, true)
       .setMeta(COMPLETION_KEY, { type: 'clear' })
   )
 }

@@ -326,7 +326,7 @@ describe("external change sync (primary editor)", () => {
     await indexCb({});
     await flush(250);
 
-    docExternalCb({ path: "a.md", content: "agent content" });
+    docExternalCb({ path: "a.md", workspacePath: store.workspacePath, content: "agent content" });
     await flush(10);
     expect(store.currentContent).toBe("agent content");
 
@@ -345,7 +345,7 @@ describe("external change sync (primary editor)", () => {
     store.isDirty = true;
     store.externalChangeNotice = { file: "a.md", at: Date.now() };
 
-    docExternalCb({ path: "a.md", content: "agent content" });
+    docExternalCb({ path: "a.md", workspacePath: store.workspacePath, snapshot: "user edit", content: "agent content" });
     await flush(10);
 
     expect(store.currentContent).toBe("agent content");
@@ -360,7 +360,7 @@ describe("external change sync (primary editor)", () => {
     store.currentContent = "B edit";
     store.isDirty = true;
 
-    docExternalCb({ path: "a.md", content: "agent wrote A" });
+    docExternalCb({ path: "a.md", workspacePath: store.workspacePath, content: "agent wrote A" });
     await flush(10);
 
     expect(store.currentContent).toBe("B edit");

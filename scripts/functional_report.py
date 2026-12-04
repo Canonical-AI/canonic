@@ -94,6 +94,9 @@ DESKTOP_RELOAD = "tests.e2e.test_external_reload"
 DESKTOP_CONFLICT = "tests.e2e.test_reference_conflict"
 
 DESKTOP_CRUD = desktop("tests.e2e.test_document_lifecycle::test_create_save_cancel_trash_restore_and_reopen_document")
+DESKTOP_BOLD = desktop(
+    "tests.e2e.test_everyday_writing::test_replace_bold_undo_redo_save_and_reopen"
+)
 
 JOURNEYS: tuple[Journey, ...] = (
     Journey(
@@ -179,23 +182,32 @@ JOURNEYS: tuple[Journey, ...] = (
     Journey(
         "Writer",
         "Edit / undo / redo",
-        "Replace text, undo the replacement and redo it while the visible result stays correct.",
+        "Replace text, apply bold, undo and redo the changes, then save and reopen.",
         (
             js(
                 "moves the visible search highlight and refreshes matches after replacing, "
                 "undoing and redoing",
                 EDITOR_FIND,
             ),
+            DESKTOP_BOLD,
         ),
-        limits="One real-ProseMirror scenario; broader editing history is not covered.",
+        limits=(
+            "One real-ProseMirror find-bar scenario plus one desktop scenario that "
+            "replaces text, toggles bold, undoes and redoes, then saves and reopens; "
+            "broader editing history is not covered."
+        ),
     ),
     Journey(
         "Writer",
         "Formatting",
-        "Apply inline formatting such as bold, italic and headings.",
-        (),
+        "Apply bold to selected text, undo and redo it, and keep it through save and reopen.",
+        (DESKTOP_BOLD,),
         complete=False,
-        limits="No automated test applies inline formatting or checks the serialized Markdown.",
+        limits=(
+            "Bold only. No automated test applies italic, strikethrough, headings, "
+            "lists or blockquotes and checks the serialized Markdown, so the journey "
+            "stays Partial even when the bold scenario passes."
+        ),
     ),
     Journey(
         "Writer",

@@ -234,10 +234,17 @@ class DesktopApp:
         Selection is set through the DOM (reliable across WebKitWebDriver
         versions); the text itself is typed as real key events so ProseMirror's
         input pipeline, dirty tracking and save path all run.
+
+        ProseMirror's trailing-node rule gives a document whose last block is
+        not a paragraph (a brand-new file is one heading) an empty paragraph at
+        the end.  That empty line *is* the paragraph the user would type into,
+        so splitting it with Enter would leave a stray blank paragraph in the
+        saved Markdown.  Press Enter only when the last block already holds
+        text; otherwise type straight into the trailing empty paragraph.
         """
         driver = self._require_driver()
         editor = driver.find_element(*EDITOR)
-        driver.execute_script(
+        empty_tail = driver.execute_script(
             """
             const el = document.querySelector('.editor-content .ProseMirror');
             el.focus();
@@ -248,10 +255,12 @@ class DesktopApp:
             range.collapse(false);
             selection.removeAllRanges();
             selection.addRange(range);
+            return last.tagName === 'P' && !last.textContent.trim();
             """,
         )
         from selenium.webdriver.common.keys import Keys
-        editor.send_keys(Keys.ENTER)
+        if not empty_tail:
+            editor.send_keys(Keys.ENTER)
         editor.send_keys(text)
 
     def screenshot(self, path: Path) -> None:

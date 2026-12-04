@@ -1,3 +1,4 @@
+mod ai_provenance;
 mod commands;
 mod diff;
 pub mod mcp;

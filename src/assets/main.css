@@ -767,6 +767,19 @@ html.grain-enabled .grain-overlay {
     visibility: visible;
 }
 
+.ProseMirror.canonic-show-ai [data-canonic-ai] {
+    color: var(--error);
+}
+
+.ProseMirror .canonic-review-filler {
+    text-decoration: underline dotted var(--warning);
+    text-underline-offset: 0.18em;
+}
+
+.ProseMirror .canonic-review-sentence {
+    background: color-mix(in srgb, var(--accent) 15%, transparent);
+}
+
 .grain-overlay::before {
     content: "";
     position: absolute;

@@ -104,6 +104,7 @@ dependencies = [
  "futures-util",
  "git2",
  "if-addrs 0.7.0",
+ "libc",
  "log",
  "mdns-sd",
  "notify",

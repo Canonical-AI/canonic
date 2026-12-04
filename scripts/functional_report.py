@@ -93,6 +93,8 @@ DESKTOP_SAVE = "tests.e2e.test_desktop_save_restart"
 DESKTOP_RELOAD = "tests.e2e.test_external_reload"
 DESKTOP_CONFLICT = "tests.e2e.test_reference_conflict"
 
+DESKTOP_CRUD = desktop("tests.e2e.test_document_lifecycle::test_create_save_cancel_trash_restore_and_reopen_document")
+
 JOURNEYS: tuple[Journey, ...] = (
     Journey(
         "Document",
@@ -101,8 +103,9 @@ JOURNEYS: tuple[Journey, ...] = (
         (
             js("document CRUD createFile() creates a new md file and opens it", DOCS),
             js("document CRUD createFile() appears in file list", DOCS),
+            DESKTOP_CRUD,
         ),
-        limits="Store-level creation only; no desktop create journey is collected here.",
+        limits="The desktop case exercises the New Document control in a disposable workspace.",
     ),
     Journey(
         "Document",
@@ -139,6 +142,7 @@ JOURNEYS: tuple[Journey, ...] = (
         "Delete / trash / restore",
         "Delete a document or directory, trash a tree item, undo the trash and restore it.",
         (
+            DESKTOP_CRUD,
             js("document CRUD delete via files.delete removes file from mock store", DOCS),
             js("directory CRUD delete removes file from nested directory", DIRS),
             js(
@@ -160,7 +164,7 @@ JOURNEYS: tuple[Journey, ...] = (
         complete=False,
         limits=(
             "Restore from the trash after closing or restarting the app has no automated "
-            "test; only delete plus in-session trash undo are covered."
+            "test; the desktop lifecycle restores before restarting."
         ),
     ),
     Journey(

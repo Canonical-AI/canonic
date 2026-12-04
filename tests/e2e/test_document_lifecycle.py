@@ -282,12 +282,19 @@ def test_create_save_cancel_trash_restore_and_reopen_document(
         description="the deleted document to appear under Trash",
     )
     assert driver.find_element(*TRASH_COUNT).text.strip() == "1"
-    assert driver.find_element(*TRASH_ITEM).find_element(
-        By.CSS_SELECTOR, ".item-name"
-    ).text.strip() == DOC_FILE
+    item = driver.find_element(*TRASH_ITEM)
+    # WebKitWebDriver's element.text comes back empty for this row even though
+    # its label renders (see the failure screenshot in the desktop artifacts);
+    # read the rendered DOM text instead. The Restore click below still proves
+    # the row is visible and hittable.
+    row_name = driver.execute_script(
+        "return (arguments[0].innerText || arguments[0].textContent || '').trim()",
+        item.find_element(By.CSS_SELECTOR, ".item-name"),
+    )
+    assert row_name == DOC_FILE, row_name
 
     # Restore only renders while the row is hovered.
-    _hover(driver, driver.find_element(*TRASH_ITEM))
+    _hover(driver, item)
     WebDriverWait(driver, 10).until(lambda d: d.find_elements(*RESTORE_BUTTON))
     driver.find_element(*RESTORE_BUTTON).click()
 

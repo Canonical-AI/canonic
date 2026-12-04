@@ -18,7 +18,7 @@ profile and workspace; they must never run against a personal workspace.
 | Host | Harness | Status |
 | --- | --- | --- |
 | macOS (this workstation, macOS 27.2 / Xcode 27.2) | XCTest UI test against an ad-hoc-signed copy of the built `.app` | **Executed and passing.** Save, restart, exact disk bytes and untouched neighbour verified |
-| Linux CI (`ubuntu-latest`) | Python + Selenium + `tauri-driver` + `WebKitWebDriver` + Xvfb | Implemented and wired in `.github/workflows/desktop-e2e.yml`; not executed here (no Linux runtime, Docker, Podman, Lima or Xvfb on this Mac; no push to trigger CI) |
+| Linux CI (`ubuntu-24.04`) | Python + Selenium + `tauri-driver` + `WebKitWebDriver` + Xvfb | Runs the compiled app; use the PR’s functional report for that revision’s results. |
 | macOS via `tauri-driver` | Tauri WebDriver | **Unsupported by design.** `tauri-driver` prints `tauri-driver is not supported on this platform` and exits on darwin |
 
 The Python suite still collects and skips cleanly on macOS with an explicit
@@ -145,16 +145,14 @@ existing repository is involved.
 
 ## CI
 
-`.github/workflows/desktop-e2e.yml` runs on pull requests to `main`/`dev` and
-manual dispatch:
+`pr-validate.yml` calls `.github/workflows/desktop-e2e.yml` on pull requests to `main` and `dev`. The desktop workflow also supports manual dispatch:
 
 - installs `webkit2gtk-driver`, `xvfb`, GTK/WebKit build deps;
 - builds the real release binary (`npm run tauri build -- --no-bundle`);
 - runs `xvfb-run -a python -m pytest tests/e2e -v`;
 - uploads screenshots, page source and `tauri-driver.log` on failure.
 
-It is separate from `pr-validate.yml` because the native compile + Xvfb is
-slower and should not delay the fast JS/Rust signal. The macOS XCTest suite is
+To review a PR, open its **PR Build Validation** Actions run and download **functional-report** under **Artifacts**. Start with document CRUD and writing, then expand individual cases. The **functional-evidence** download contains the underlying results. Desktop runs alongside JS and Rust; the report collects all three. The macOS XCTest suite is
 not in CI: GitHub's macOS runners need an interactive Accessibility grant for
 UI testing, and there is no guarantee the runner has one. Run it locally.
 

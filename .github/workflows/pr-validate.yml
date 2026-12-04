@@ -10,6 +10,7 @@ on:
 
 env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
+  CARGO_TERM_COLOR: never
 
 permissions:
   contents: read
@@ -45,8 +46,34 @@ jobs:
       - name: Install dependencies
         run: npm ci --no-audit --no-fund
 
-      - name: Run tests
-        run: npm test
+      - name: Prepare evidence directory
+        # Node keeps this portable: the Windows legs use PowerShell by default.
+        run: |
+          node -e "require('node:fs').mkdirSync('ci-evidence', { recursive: true })"
+
+      - name: Run tests (Vitest JSON)
+        id: vitest
+        # Keep the raw reporter output even when cases fail, so the evidence
+        # upload below always has the real per-test results to publish.
+        continue-on-error: true
+        run: >-
+          npm test --
+          --reporter=default
+          --reporter=json
+          --outputFile=ci-evidence/vitest-${{ matrix.os }}.json
+
+      - name: Upload Vitest evidence
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: evidence-vitest-${{ matrix.os }}
+          path: ci-evidence/vitest-${{ matrix.os }}.json
+          if-no-files-found: warn
+          retention-days: 14
+
+      - name: Fail job when Vitest failed
+        if: steps.vitest.outcome == 'failure'
+        run: exit 1
 
   rust:
     # Lint + test the Tauri backend. Compile failures and clippy warnings here
@@ -91,9 +118,160 @@ jobs:
       - name: Clippy
         run: cargo clippy --all-targets -- -D warnings
 
+      - name: Prepare evidence directory
+        # Absolute path: the job's default working directory is src-tauri.
+        run: mkdir -p "$GITHUB_WORKSPACE/ci-evidence"
+
       - name: Test native backend
-        run: cargo test --locked --workspace --all-targets
+        id: cargo-test
+        continue-on-error: true
+        # tee preserves the cargo console output as the evidence artifact; the
+        # pipefail keeps cargo's exit status so the job still goes red.
+        run: |
+          set -o pipefail
+          cargo test --locked --workspace --all-targets 2>&1 \
+            | tee "$GITHUB_WORKSPACE/ci-evidence/rust-ubuntu.log"
 
       - name: Exercise opt-in mDNS discovery tests
+        id: cargo-ignored
+        continue-on-error: true
+        # A separate rust*.log so the report can see the opt-in run for what it
+        # is. The default suite logs these as `ignored`; this log records the
+        # actual pass/fail, and the generator resolves the pair to the real
+        # result instead of treating ignored-by-default as no evidence.
         run: |
-          cargo test --locked --lib discovery::tests:: -- --ignored --test-threads=1
+          set -o pipefail
+          cargo test --locked --lib discovery::tests:: -- --ignored --test-threads=1 2>&1 \
+            | tee "$GITHUB_WORKSPACE/ci-evidence/rust-optin-ubuntu.log"
+
+      - name: Upload cargo evidence
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: evidence-rust-ubuntu
+          path: ci-evidence/rust*.log
+          if-no-files-found: warn
+          retention-days: 14
+
+      - name: Fail job when native tests failed
+        if: steps.cargo-test.outcome == 'failure' || steps.cargo-ignored.outcome == 'failure'
+        run: exit 1
+
+  desktop:
+    # Reuse the single Linux WebDriver build instead of compiling Tauri again
+    # for the report. The called workflow uploads `desktop*.xml` JUnit data into
+    # this same run, so the report job can download it with no extra build.
+    name: Desktop E2E (Linux)
+    if: github.event_name == 'pull_request'
+    uses: ./.github/workflows/desktop-e2e.yml
+
+  report:
+    # Always publish a report, even when one or more suites failed. The job only
+    # fails when the report itself could not be generated, so a red test does
+    # not hide the downloadable Markdown artifact.
+    name: Functional coverage report
+    needs: [test, rust, desktop]
+    if: always() && github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v6
+
+      - name: Setup Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+
+      - name: Prepare evidence directory
+        # Start clean so a checked-in file can never masquerade as a test
+        # artifact or a previously generated report.
+        run: |
+          rm -rf evidence
+          mkdir -p evidence
+          rm -f functional-report.md
+
+      - name: Download collected test evidence
+        # A job that failed before writing evidence leaves nothing to download;
+        # the generator will report that suite as missing rather than abort.
+        continue-on-error: true
+        uses: actions/download-artifact@v8
+        with:
+          pattern: evidence-*
+          path: evidence
+          merge-multiple: true
+
+      - name: Upload raw test evidence
+        # Publish the raw Vitest/pytest/cargo artifacts before report
+        # generation, so they survive even if the generator itself fails.
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: functional-evidence
+          path: evidence/
+          if-no-files-found: warn
+          retention-days: 30
+
+      - name: Build functional coverage report
+        env:
+          # github.sha is the merge commit on pull_request; the report must name
+          # the actual PR head revision a reader can check out.
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          mkdir -p evidence
+          code=0
+          python3 scripts/functional_report.py \
+            --input evidence \
+            --output functional-report.md \
+            --sha "$HEAD_SHA" \
+            --run-url "$RUN_URL" || code=$?
+          if [ ! -s functional-report.md ]; then
+            {
+              echo "# Canonic functional results"
+              echo
+              echo "- **Revision:** \`$HEAD_SHA\`"
+              echo "- **Run:** $RUN_URL"
+              echo "- **Overall:** **UNAVAILABLE**"
+              echo
+              echo "The report generator did not produce output (exit $code)."
+              echo "Inspect the test jobs and the raw \`functional-evidence\` artifact."
+            } > functional-report.md
+            exit 1
+          fi
+          # Exit 1 means "report written, verdict is not PASS". That is a test
+          # result, not a pipeline failure; only a generator error (2) fails.
+          if [ "$code" -eq 2 ]; then
+            exit 2
+          fi
+
+      - name: Upload functional report
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: functional-report
+          path: functional-report.md
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Summarize report
+        if: always()
+        env:
+          TEST_RESULT: ${{ needs.test.result }}
+          RUST_RESULT: ${{ needs.rust.result }}
+          DESKTOP_RESULT: ${{ needs.desktop.result }}
+        run: |
+          if [ -f functional-report.md ]; then
+            {
+              echo "## Functional coverage report"
+              echo
+              grep -m1 'Overall' functional-report.md || true
+              echo
+              if [ "$TEST_RESULT" != "success" ] || [ "$RUST_RESULT" != "success" ] || [ "$DESKTOP_RESULT" != "success" ]; then
+                echo "> **Test jobs did not all succeed** (JS: $TEST_RESULT, Rust: $RUST_RESULT, Desktop: $DESKTOP_RESULT). The report only reflects the evidence that was uploaded."
+                echo
+              fi
+              echo "Download the **functional-report** artifact for the function-level breakdown."
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi

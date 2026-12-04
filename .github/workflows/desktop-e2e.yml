@@ -9,20 +9,18 @@ name: Desktop E2E (Linux)
 # The workflow builds the release binary rather than a bundle: WebDriver must
 # launch the executable directly, and bundling adds packaging time without
 # changing what is exercised.
+#
+# It is called by pr-validate.yml so a PR compiles the desktop binary once and
+# the report job can collect `desktop*.xml` from the same run. It can still be
+# run on its own from the Actions tab. Caller concurrency owns cancellation;
+# defining a group here would fight the caller's run.
 
 on:
-  pull_request:
-    branches:
-      - main
-      - dev
+  workflow_call:
   workflow_dispatch:
 
 permissions:
   contents: read
-
-concurrency:
-  group: desktop-e2e-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
 
 jobs:
   linux-webdriver:
@@ -90,19 +88,42 @@ jobs:
           npm run tauri build -- --no-bundle \
             --config '{"bundle":{"createUpdaterArtifacts":false}}'
 
+      - name: Prepare evidence directory
+        run: mkdir -p ci-evidence
+
       - name: Run desktop E2E
+        id: pytest
+        # Write the JUnit file even when journeys fail, then publish it before
+        # this job is allowed to go red.
+        continue-on-error: true
         env:
           CANONIC_BINARY: ${{ github.workspace }}/src-tauri/target/release/canonic
           E2E_ARTIFACTS: ${{ github.workspace }}/tests/e2e/artifacts
         run: |
           xvfb-run -a -s "-screen 0 1440x1000x24" \
-            python -m pytest tests/e2e -v --tb=short
+            python -m pytest tests/e2e -v --tb=short \
+            --junitxml="$GITHUB_WORKSPACE/ci-evidence/desktop-linux.xml"
+
+      - name: Upload desktop evidence
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: evidence-desktop-linux
+          path: ci-evidence/desktop-linux.xml
+          if-no-files-found: warn
+          retention-days: 14
 
       - name: Upload E2E diagnostics
-        if: failure()
+        # continue-on-error means failure() stays false on a red pytest run, so
+        # key off the step outcome directly.
+        if: steps.pytest.outcome == 'failure'
         uses: actions/upload-artifact@v7
         with:
           name: desktop-e2e-artifacts
           if-no-files-found: ignore
           path: |
             tests/e2e/artifacts/
+
+      - name: Fail job when desktop E2E failed
+        if: steps.pytest.outcome == 'failure'
+        run: exit 1

@@ -212,8 +212,13 @@ class JourneyTableTests(unittest.TestCase):
             report = render(Path(tmp))
         formatting = row_for(report, "Formatting")
         tables = row_for(report, "Tables")
-        self.assertEqual(formatting[3], "0")
-        self.assertEqual(formatting[-1], "**No test**")
+        # Formatting has one expected desktop case; with no artifacts it is
+        # Missing, not a pass, and not silently treated as untested.
+        self.assertEqual(formatting[3], "1")
+        self.assertEqual(formatting[7], "1")
+        self.assertEqual(formatting[-1], "**Missing**")
+        self.assertEqual(tables[3], "0")
+        self.assertEqual(tables[7], "0")
         self.assertEqual(tables[-1], "**No test**")
         self.assertIn("**No automated test is registered for this journey.**", report)
         self.assertNotIn("**Overall:** **PASS**", report)
@@ -340,6 +345,99 @@ class ExactMatchingTests(unittest.TestCase):
         )[0]
         name = "tests.e2e.test_desktop_save_restart::test_save_then_restart_round_trips_through_disk"
         self.assertEqual(missing.count(name), 1)
+
+
+# ---------------------------------------------------------------------------
+# Everyday-writing (bold) mapping
+# ---------------------------------------------------------------------------
+
+
+EVERYDAY_MODULE = "tests.e2e.test_everyday_writing"
+EVERYDAY_BOLD = f"{EVERYDAY_MODULE}::test_replace_bold_undo_redo_save_and_reopen"
+
+
+class EverydayWritingMappingTests(unittest.TestCase):
+    """The bold desktop case feeds edit history and bold, and nothing else."""
+
+    def assert_mapping(self):
+        edit = next(j for j in fr.JOURNEYS if j.title == "Edit / undo / redo")
+        formatting = next(j for j in fr.JOURNEYS if j.title == "Formatting")
+        tables = next(j for j in fr.JOURNEYS if j.title == "Tables")
+        self.assertIn(fr.DESKTOP_BOLD, edit.expected)
+        self.assertEqual(formatting.expected, (fr.DESKTOP_BOLD,))
+        self.assertFalse(formatting.complete, "only bold is exercised")
+        self.assertIn("Bold only", formatting.limits)
+        self.assertEqual(tables.expected, (), "tables stay untested")
+
+    def render_bold(self, status: str, message: str = "") -> str:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            write_junit(
+                root,
+                "desktop-linux.xml",
+                [
+                    {
+                        "classname": EVERYDAY_MODULE,
+                        "name": "test_replace_bold_undo_redo_save_and_reopen",
+                        "status": status,
+                        "message": message,
+                    }
+                ],
+                hostname="linux-runner",
+            )
+            report = render(root)
+        return report
+
+    def test_passing_bold_case_is_partial_not_pass(self):
+        report = self.render_bold("passed")
+        formatting = row_for(report, "Formatting")
+        self.assertEqual(formatting[2], "Desktop")
+        self.assertEqual(formatting[3:9], ["1", "1", "0", "0", "0", "Linux"])
+        self.assertEqual(formatting[-1], "**Partial**")
+
+        edit = row_for(report, "Edit / undo / redo")
+        self.assertEqual(edit[2], "Desktop")
+        self.assertEqual(edit[3:8], ["2", "1", "0", "0", "1"])
+        self.assertEqual(edit[-1], "**Partial**")
+        self.assertEqual(row_for(report, "Tables")[-1], "**No test**")
+
+    def test_skipped_bold_case_is_not_a_pass(self):
+        report = self.render_bold("skipped", "tauri-driver exits on macOS")
+        formatting = row_for(report, "Formatting")
+        self.assertEqual(formatting[3:8], ["1", "0", "0", "1", "0"])
+        self.assertEqual(formatting[-1], "**Skipped**")
+        self.assertEqual(row_for(report, "Edit / undo / redo")[-1], "**Partial**")
+        self.assertIn("### Skipped tests (not passes)", report)
+        self.assertIn(EVERYDAY_BOLD, report)
+        self.assertNotIn("**Overall:** **PASS**", report)
+
+    def test_missing_bold_case_is_missing_not_untested(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            report = render(Path(tmp))
+        formatting = row_for(report, "Formatting")
+        self.assertEqual(formatting[3:8], ["1", "0", "0", "0", "1"])
+        self.assertEqual(formatting[-1], "**Missing**")
+        self.assertEqual(row_for(report, "Edit / undo / redo")[-1], "**Missing**")
+        missing = report.split("### Expected tests not found", 1)[1]
+        self.assertIn(EVERYDAY_BOLD, missing)
+        self.assertEqual(row_for(report, "Tables")[-1], "**No test**")
+
+    def test_failed_bold_case_fails_both_journeys(self):
+        report = self.render_bold("failed", "AssertionError: expected **bold** on disk")
+        self.assertEqual(row_for(report, "Formatting")[-1], "**Fail**")
+        self.assertEqual(row_for(report, "Edit / undo / redo")[-1], "**Fail**")
+        self.assertIn("AssertionError: expected **bold** on disk", report)
+        self.assertIn("**Overall:** **FAIL**", report)
+        self.assertNotIn("**Overall:** **PASS**", report)
+
+    def test_manifest_maps_the_bold_case_once(self):
+        self.assert_mapping()
+        where = [
+            journey.title
+            for journey in fr.JOURNEYS
+            if fr.DESKTOP_BOLD in journey.expected
+        ]
+        self.assertEqual(where, ["Edit / undo / redo", "Formatting"])
 
 
 # ---------------------------------------------------------------------------
@@ -741,7 +839,11 @@ class RealEvidenceTests(unittest.TestCase):
         formatting = fr.summarize_journey(
             next(j for j in fr.JOURNEYS if j.title == "Formatting"), bundle.results
         )
-        self.assertEqual(formatting.verdict, "No test")
+        if any(r.suite == fr.DESKTOP for r in bundle.results):
+            self.assertNotEqual(formatting.verdict, "No test")
+        else:
+            # The bold case is the only Formatting evidence and it is desktop-only.
+            self.assertEqual(formatting.verdict, "Missing")
         missing_js = [
             ref.name
             for journey in fr.JOURNEYS
@@ -753,9 +855,16 @@ class RealEvidenceTests(unittest.TestCase):
     def test_real_report_keeps_no_test_rows(self):
         root = self.root
         assert root is not None
-        report = fr.render_report(fr.discover(root), "83e1234", None, generated=FIXED)
+        bundle = fr.discover(root)
+        report = fr.render_report(bundle, "83e1234", None, generated=FIXED)
         self.assertIn("359", report)
-        self.assertIn("| Writer | [Formatting](#detail-formatting) | — | 0 | 0 | 0 | 0 | 0 | — | **No test** |", report)
+        # Formatting now has an expected case, so it can never render as 0 tests.
+        self.assertNotIn("| Writer | [Formatting](#detail-formatting) | — | 0 |", report)
+        if not any(r.suite == fr.DESKTOP for r in bundle.results):
+            self.assertIn(
+                "| Writer | [Formatting](#detail-formatting) | — | 1 | 0 | 0 | 0 | 1 | — | **Missing** |",
+                report,
+            )
         self.assertIn("| Writer | [Tables](#detail-tables) | — | 0 | 0 | 0 | 0 | 0 | — | **No test** |", report)
 
 

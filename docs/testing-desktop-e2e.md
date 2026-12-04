@@ -80,6 +80,17 @@ fixture data (used by both harnesses).
 This Linux suite is **not** claimed as a pass; it is wired for CI and can be run
 on any Linux host with the dependencies below.
 
+### Everyday writing: bold
+
+`tests/e2e/test_everyday_writing.py::test_replace_bold_undo_redo_save_and_reopen`
+drives the real editor through replace text, bold, undo, redo, save and reopen,
+then checks the document content again. It is the only automated formatting
+evidence, and it covers **bold only**: italic, strikethrough, headings, lists
+and blockquotes have no desktop test. `scripts/functional_report.py` therefore
+lists the case under both **Edit / undo / redo** and **Formatting**, keeps
+Formatting **Partial** even when the case passes, and leaves **Tables** as
+**No test**.
+
 ## Running the macOS XCTest suite
 
 ```sh

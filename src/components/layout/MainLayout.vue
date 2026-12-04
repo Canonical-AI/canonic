@@ -29,7 +29,9 @@
                     @reload-config="reloadConfig"
                 />
             </div>
-            <div class="titlebar-center" data-tauri-drag-region></div>
+            <div class="titlebar-center" data-tauri-drag-region>
+                <span v-if="isDevMode" class="dev-mode-banner">Dev mode</span>
+            </div>
             <div class="titlebar-right" @mousedown="onTitlebarRightMouseDown">
                 <!-- Font toggle -->
                 <button
@@ -174,6 +176,7 @@
                 </button>
                 <img src="/canonical-logo.svg" alt="" class="mobile-logo" />
                 <span class="app-name">canonic</span>
+                <span v-if="isDevMode" class="dev-mode-banner">Dev mode</span>
             </div>
             <div class="mobile-header-right" @mousedown="onTitlebarRightMouseDown">
                 <!-- Focus mode toggle -->
@@ -688,6 +691,7 @@ import { matchesHotkey } from "../../utils/hotkey.js";
 import { useAppMenu } from "../../composables/useAppMenu.js";
 
 const store = useAppStore();
+const isDevMode = import.meta.env.DEV;
 const router = useRouter();
 const searchViewRef = ref(null);
 
@@ -1440,6 +1444,21 @@ function openMobileSearch() {
     font-size: 0.875rem;
     font-weight: 600;
     letter-spacing: -0.01em;
+    pointer-events: none;
+}
+
+.dev-mode-banner {
+    display: inline-block;
+    border: 1px solid color-mix(in srgb, var(--warning) 48%, transparent);
+    border-radius: 4px;
+    background: color-mix(in srgb, var(--warning) 15%, transparent);
+    color: var(--warning);
+    padding: 2px 6px;
+    font-size: 0.625rem;
+    font-weight: 700;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+    white-space: nowrap;
     pointer-events: none;
 }
 

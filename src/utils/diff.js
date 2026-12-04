@@ -1,6 +1,8 @@
+import { readAiMarkdown } from './ai-markdown.js';
+
 function buildOps(before, after) {
-  const a = (before ?? "").split("\n");
-  const b = (after ?? "").split("\n");
+  const a = readAiMarkdown(before ?? "").body.split("\n");
+  const b = readAiMarkdown(after ?? "").body.split("\n");
   const m = a.length;
   const n = b.length;
   const dp = Array.from({ length: m + 1 }, () => new Array(n + 1).fill(0));
@@ -45,7 +47,11 @@ export function generateDiff(before, after, contextLines = 3) {
   const changed = new Set(
     ops.map((op, idx) => (op.type !== "eq" ? idx : -1)).filter((x) => x >= 0),
   );
-  if (!changed.size) return "(no changes)";
+  if (!changed.size) {
+    const prior = readAiMarkdown(before ?? "").ranges;
+    const next = readAiMarkdown(after ?? "").ranges;
+    return JSON.stringify(prior) === JSON.stringify(next) ? "(no changes)" : "(AI attribution changed)";
+  }
 
   const visible = new Set();
   for (const idx of changed) {

@@ -1,10 +1,12 @@
 import { $node } from '@milkdown/utils'
 import { visit, SKIP } from 'unist-util-visit'
 
+export const wikiLinkPattern = () => /\[\[\s*([^\]#\s][^\]#]*?)\s*(?:#([^\]]+?))?\s*\]\]/g
+
 export function wikiLinkRemarkPlugin() {
   return (tree) => {
     visit(tree, 'text', (node, index, parent) => {
-      const regex = /\[\[\s*([^\]#\s][^\]#]*?)\s*(?:#([^\]]+?))?\s*\]\]/g
+      const regex = wikiLinkPattern()
       let match
       let lastIndex = 0
       const newNodes = []

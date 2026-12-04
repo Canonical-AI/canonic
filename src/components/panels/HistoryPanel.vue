@@ -199,10 +199,6 @@ const commitError = ref('')
 
 async function commit() {
   if (!commitMsg.value.trim() || committing.value) return
-  if (store.isDirty) {
-    await window.canonic.files.write(store.workspacePath, store.currentFile, store.currentContent)
-    store.isDirty = false
-  }
   committing.value = true
   commitError.value = ''
   commitSuccess.value = false

@@ -16,10 +16,12 @@ import {
     defaultValueCtx,
     editorViewCtx,
     editorViewOptionsCtx,
+    editorStateOptionsCtx,
+    remarkCtx,
+    serializerCtx,
     prosePluginsCtx,
     remarkPluginsCtx,
 } from "@milkdown/core";
-import { commonmark } from "@milkdown/preset-commonmark";
 import { gfm } from "@milkdown/preset-gfm";
 import { history } from "@milkdown/plugin-history";
 import { listener, listenerCtx } from "@milkdown/plugin-listener";
@@ -38,7 +40,7 @@ import {
 } from "@prosemirror-adapter/vue";
 import FloatingToolbar from "./FloatingToolbar.vue";
 import { $view, $prose } from "@milkdown/utils";
-import { wikiLinkRemarkPlugin, wikiLinkNode } from "./wiki-link/index.js";
+import { wikiLinkRemarkPlugin, wikiLinkNode, wikiLinkPattern } from "./wiki-link/index.js";
 import WikiLinkChip from "./wiki-link/WikiLinkChip.vue";
 import WikiLinkTooltip from "./wiki-link/WikiLinkTooltip.vue";
 import SlashMenuTooltip from "./slash-menu/SlashMenuTooltip.vue";
@@ -46,6 +48,9 @@ import { createSlashMenuPlugin } from "./slash-menu/index.js";
 import TableToolbar from "./TableToolbar.vue";
 import EditorContextMenu from "./EditorContextMenu.vue";
 import { createInlineCompletionPlugin } from "./inline-completion/index.js";
+import { readAiMarkdown, encodeAiMarkdown } from '../../utils/ai-markdown.js';
+import { commonmarkWithAiProvenance, aiProvenanceMark, applyRawAiRanges, createAiProvenancePlugin, serializeAiRanges, withoutAiMarks, AI_VISIBLE_META } from './aiProvenancePlugin.js';
+import { createWritingReviewPlugin, WRITING_REVIEW_KEY } from "./writingReviewPlugin.js";
 import { isInTable, selectedRect } from "@milkdown/prose/tables";
 
 // Milkdown's GFM table schema splits rows into `table_header_row` and
@@ -1292,20 +1297,44 @@ const preserveEmptyLinesRemark = () => (tree) => {
 
 // --- Editor setup ---
 
+let lastSerializedDoc;
+let lastEmittedMarkdown;
+let disposed = false;
+
+function emitEditorChange(ctx, doc) {
+    if (disposed || doc.eq(lastSerializedDoc)) return;
+    const markdown = serializeEditor(ctx, doc);
+    lastSerializedDoc = doc;
+    if (markdown === lastEmittedMarkdown) return;
+    lastEmittedMarkdown = markdown;
+    emit('update', markdown);
+}
+
+function serializeEditor(ctx, doc) {
+    const markdown = ctx.get(serializerCtx)(withoutAiMarks(doc));
+    const body = stripEmptyLineBr(markdown.replace(/\\\[\\\[/g, "[["));
+    const parse = (source) => ctx.get(remarkCtx).parse(source);
+    return encodeAiMarkdown(body, serializeAiRanges(doc, body, parse, wikiLinkPattern));
+}
+
 const { loading, get } = useEditor((root) =>
     Editor.make()
         .config((ctx) => {
             ctx.set(rootCtx, root);
-            ctx.set(defaultValueCtx, props.content || "");
+            lastEmittedMarkdown = props.content || "";
+            const source = readAiMarkdown(lastEmittedMarkdown);
+            ctx.set(defaultValueCtx, source.body);
+            ctx.set(editorStateOptionsCtx, (options) => {
+                lastSerializedDoc = applyRawAiRanges(options.doc, source.body, source.ranges, (body) => ctx.get(remarkCtx).parse(body), wikiLinkPattern);
+                return { ...options, doc: lastSerializedDoc };
+            });
             ctx.update(editorViewOptionsCtx, (prev) => ({
                 ...prev,
                 editable: () => !editorReadonly.value,
             }));
-            ctx.get(listenerCtx).markdownUpdated((lctx, markdown) => {
-                const fixed = stripEmptyLineBr(
-                    markdown.replace(/\\\[\\\[/g, "[["),
-                );
-                emit("update", fixed);
+            ctx.get(listenerCtx).updated((lctx, doc) => {
+                if (disposed) return;
+                emitEditorChange(lctx, doc);
                 // Re-evaluate which anchors still match after the edit.
                 const view = lctx.get(editorViewCtx);
                 if (view) reportStaleAnchors(view, props.comments || []);
@@ -1315,6 +1344,8 @@ const { loading, get } = useEditor((root) =>
                 highlightPlugin,
                 linkClickPlugin,
                 findReplacePlugin(),
+                createAiProvenancePlugin(store.showAiEdits),
+                createWritingReviewPlugin(),
             ]);
             ctx.update(remarkPluginsCtx, (plugins) => [
                 ...plugins,
@@ -1323,8 +1354,9 @@ const { loading, get } = useEditor((root) =>
                 { plugin: wikiLinkRemarkPlugin, options: {} },
             ]);
         })
-        .use(commonmark)
+        .use(commonmarkWithAiProvenance)
         .use(gfm)
+        .use(aiProvenanceMark)
         .use(history)
         .use(listener)
         .use(floatingToolbarPlugin)
@@ -1361,7 +1393,21 @@ const { loading, get } = useEditor((root) =>
         ),
 );
 
-onUnmounted(() => themeObserver.disconnect());
+onUnmounted(() => {
+    disposed = true;
+    themeObserver.disconnect();
+});
+
+watch([loading, () => store.showAiEdits, () => store.showWritingReview], ([isLoading, showAi, review]) => {
+    if (isLoading) return;
+    get()?.action((ctx) => {
+        const view = ctx.get(editorViewCtx);
+        view.dispatch(view.state.tr
+            .setMeta(AI_VISIBLE_META, !!showAi)
+            .setMeta(WRITING_REVIEW_KEY, !!review)
+            .setMeta('addToHistory', false));
+    });
+}, { immediate: true });
 
 function dispatchHighlights(comments) {
     get()?.action((ctx) => {
@@ -1499,7 +1545,15 @@ function getSelectedText() {
     return out;
 }
 
+function flushContent() {
+    get()?.action((ctx) => {
+        const view = ctx.get(editorViewCtx);
+        emitEditorChange(ctx, view.state.doc);
+    });
+}
+
 defineExpose({
+    flushContent,
     hasLinkAtSelection,
     addLink,
     removeLink,

@@ -1,8 +1,10 @@
 import { describe, it, expect, beforeEach, vi } from "vitest";
 import { setActivePinia, createPinia } from "pinia";
 import { useAppStore } from "../../src/store/index.js";
+import { encodeAiMarkdown, readAiMarkdown } from "../../src/utils/ai-markdown.js";
 
 const mockFiles = {};
+let notifyAgentWrite;
 
 const mockApi = {
   config: {
@@ -20,6 +22,7 @@ const mockApi = {
     openDirectoryDialog: vi.fn(),
   },
   files: {
+    onDocExternalUpdate: (callback) => { notifyAgentWrite = callback; },
     list: vi.fn(async () =>
       Object.entries(mockFiles).map(([p]) => ({
         path: p,
@@ -238,6 +241,39 @@ describe("document CRUD", () => {
     expect(result.success).toBe(true);
     expect(store.commitLog).toHaveLength(1);
     expect(store.commitLog[0].message.trim()).toBe("Add plan");
+  });
+
+  it("checkpoint flushes a pending AI edit into the file before Git reads it", async () => {
+    mockFiles["plan.md"] = "Draft:\n";
+    await store.openFile("plan.md");
+    store.setEditorFlush(() => {
+      store.currentContent = encodeAiMarkdown("Draft: blue sky", [[7, 15]]);
+      store.isDirty = true;
+    });
+    mockApi.git.commit.mockImplementationOnce(async (_workspace, file) => {
+      const { body, ranges } = readAiMarkdown(mockFiles[file]);
+      expect(ranges.map(([start, end]) => body.slice(start, end))).toEqual(["blue sky"]);
+      return { success: true, oid: "deadbeef" };
+    });
+    expect(await store.commitFile("AI draft")).toMatchObject({ success: true });
+    expect(store.isDirty).toBe(false);
+  });
+
+  it("loads an agent write unless the user edited after the saved snapshot", async () => {
+    mockFiles["plan.md"] = "Draft:\n";
+    await store.openFile("plan.md");
+    const content = encodeAiMarkdown("Draft: blue sky", [[7, 15]]);
+    const snapshot = "Draft: my notes";
+    store.currentContent = "Draft: newer notes";
+    store.isDirty = true;
+    const event = { path: "plan.md", workspacePath: "/ws", snapshot, content };
+    notifyAgentWrite(event);
+    expect(store.currentContent).toBe("Draft: newer notes");
+    expect(store.externalChangeNotice).toMatchObject({ file: "plan.md" });
+    store.currentContent = snapshot;
+    notifyAgentWrite(event);
+    expect(store.currentContent).toBe(content);
+    expect(store.isDirty).toBe(false);
   });
 
   it("renameFile() moves content to new path and updates currentFile", async () => {

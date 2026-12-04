@@ -280,6 +280,7 @@ import MilkdownEditor from "./MilkdownEditor.vue";
 import InDocFindBar from "./InDocFindBar.vue";
 import { matchesHotkey } from "../../utils/hotkey.js";
 import { storage } from "../../utils/storage.js";
+import { isTrailingBlankOnly } from "../../utils/editor-content.js";
 import ForkDocModal from "../modals/ForkDocModal.vue";
 import SaveVersionModal from "../modals/SaveVersionModal.vue";
 
@@ -516,10 +517,17 @@ watch(
 );
 
 function onContentUpdate(markdown) {
-    if (markdown !== store.currentContent) {
+    if (markdown === store.currentContent) return;
+    // Loading a document always adds Milkdown's synthetic trailing paragraph,
+    // which serializes as an extra blank line.  Adopt that normalization into
+    // currentContent rather than calling it an unsaved edit; otherwise every
+    // new document opens with Save enabled and an "Unsaved" badge.
+    if (!store.isDirty && isTrailingBlankOnly(store.currentContent, markdown)) {
         store.currentContent = markdown;
-        store.isDirty = true;
+        return;
     }
+    store.currentContent = markdown;
+    store.isDirty = true;
 }
 
 function flushActiveEditor() {
